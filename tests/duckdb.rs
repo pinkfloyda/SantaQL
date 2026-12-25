@@ -110,11 +110,24 @@ fn canonical_query_matches_json_and_nested_parquet_and_direct_sql() {
             quote(&parquet),
         ))
         .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_parquet({})", quote(&parquet));
     check(
-        &Database::open_folder(&temp.0).unwrap(),
+        &database,
         query,
         expected,
-        &format!("{ORDER_SQL}read_parquet({}) AS o", quote(&parquet)),
+        &format!("{ORDER_SQL}{source} AS o"),
+    );
+    check(
+        &database,
+        "Order { id, quantities: lineItems.shipments.qty }",
+        vec![
+            json!({"id":"O1","quantities":[[2,3],[]]}),
+            json!({"id":"O2","quantities":[]}),
+        ],
+        &format!(
+            "SELECT id, list_transform(lineItems, lambda i: list_transform(i.shipments, lambda s: s.qty)) AS quantities FROM {source}"
+        ),
     );
 }
 
@@ -165,8 +178,24 @@ fn mixed_folder_supports_csv_json_and_relational_parquet_joins() {
     check(
         &database,
         &include_str!("../examples/join.santaql").replace("left join", "join"),
-        matched,
+        matched.clone(),
         &sql(&source, "JOIN"),
+    );
+    let orders = quote(&temp.0.join("Order.json"));
+    let backup = quote(&temp.0.join("Backup.csv"));
+    check(
+        &database,
+        "Order | unnest lineItems as item \
+         | join Product [p] on item.sku == p.sku and p.active \
+         | join Backup [b] on item.sku == b.sku and p.stock == b.stock \
+         { orderId: id, sku: item.sku, category: p.category, stock: b.stock }",
+        matched,
+        &format!(
+            "SELECT o.id AS orderId, i.item.sku AS sku, p.category, b.stock \
+                  FROM read_json_auto({orders}) o CROSS JOIN LATERAL UNNEST(o.lineItems) AS i(item) \
+                  JOIN {source} p ON i.item.sku = p.sku AND p.active \
+                  JOIN read_csv_auto({backup}) b ON i.item.sku = b.sku AND p.stock = b.stock"
+        ),
     );
 }
 

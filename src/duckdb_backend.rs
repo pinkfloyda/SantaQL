@@ -1,0 +1,302 @@
+//! Local file catalog and execution using an embedded DuckDB connection.
+
+mod json_schema;
+mod sql;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use duckdb::{Connection, arrow::datatypes::DataType};
+use serde_json::Value;
+
+use crate::{
+    Error, Result, compile, error,
+    plan::{Catalog, Field, Kind, Plan, Schema, Type},
+};
+
+pub struct Database {
+    connection: Connection,
+    sources: BTreeMap<String, String>,
+    catalog: Catalog,
+}
+
+impl Database {
+    pub fn new() -> Result<Self> {
+        let connection = Connection::open_in_memory().map_err(duckdb_error)?;
+        connection
+            .execute_batch(
+                "SET autoinstall_known_extensions = false; \
+             SET autoload_known_extensions = false; \
+             SET disabled_optimizers = 'cte_filter_pusher';",
+            )
+            .map_err(duckdb_error)?;
+        Ok(Self {
+            connection,
+            sources: BTreeMap::new(),
+            catalog: Catalog::new(),
+        })
+    }
+
+    pub fn open_folder(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut database = Self::new()?;
+        let mut paths = fs::read_dir(path)
+            .map_err(io_error(path))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io_error(path))?;
+        paths.sort();
+        for path in paths {
+            let Some(format) = Format::of(&path) else {
+                continue;
+            };
+            if !path.is_file()
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.') || name.ends_with(".schema.json"))
+            {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Error(format!("file name must be valid UTF-8: {}", path.display())))?
+                .to_owned();
+            database.register(&name, &path, format)?;
+        }
+        Ok(database)
+    }
+
+    pub fn register_file(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let format = Format::of(path)
+            .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
+        self.register(name, path, format)
+    }
+
+    fn register(&mut self, name: &str, path: &Path, format: Format) -> Result<()> {
+        if self.catalog.contains_key(name) {
+            return error(format!(
+                "duplicate source name {name:?} while registering {}",
+                path.display()
+            ));
+        }
+        let path = path.canonicalize().map_err(io_error(path))?;
+        let path_text = path
+            .to_str()
+            .ok_or_else(|| Error(format!("path must be valid UTF-8: {}", path.display())))?;
+        let filename = sql::string(&literal_glob(path_text));
+        let (source, schema) = match format {
+            Format::Csv => {
+                let source = format!(
+                    "read_csv_auto({filename}, header = true, sample_size = -1, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR'])"
+                );
+                let schema = self
+                    .inspect(&source)
+                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+                (source, schema)
+            }
+            Format::Parquet => {
+                let source = format!("read_parquet({filename})");
+                let schema = self
+                    .inspect(&source)
+                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+                (source, schema)
+            }
+            Format::Json => {
+                let schema = json_schema::read(&path)?;
+                validate_schema(&schema)?;
+                let columns = schema
+                    .iter()
+                    .map(|field| {
+                        format!(
+                            "{}: {}",
+                            sql::string(&field.name),
+                            sql::string(&sql::data_type(&field.ty))
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let source = format!(
+                    "read_json({filename}, columns = {{{}}}, records = true)",
+                    columns.join(", ")
+                );
+                (source, schema)
+            }
+        };
+        validate_schema(&schema)?;
+        self.catalog.insert(name.into(), schema);
+        self.sources.insert(name.into(), source);
+        Ok(())
+    }
+
+    fn inspect(&self, source: &str) -> Result<Schema> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
+            .map_err(duckdb_error)?;
+        let rows = statement.query_arrow([]).map_err(duckdb_error)?;
+        rows.get_schema()
+            .fields()
+            .iter()
+            .map(|field| arrow_field(field))
+            .collect()
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn plan(&self, query: &str) -> Result<Plan> {
+        compile(query, &self.catalog)
+    }
+
+    pub fn sql(&self, plan: &Plan) -> Result<String> {
+        validate_plan(plan)?;
+        sql::lower(plan, &self.sources)
+    }
+
+    pub fn execute(&self, plan: &Plan) -> Result<Vec<Value>> {
+        let query = self.sql(plan)?;
+        let object = sql::row_struct("santa_result", &plan.schema);
+        let query = format!("SELECT to_json({object})::VARCHAR FROM ({query}) AS santa_result");
+        let mut statement = self.connection.prepare(&query).map_err(duckdb_error)?;
+        let mut rows = statement.query([]).map_err(duckdb_error)?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next().map_err(duckdb_error)? {
+            let text: String = row.get(0).map_err(duckdb_error)?;
+            result.push(
+                serde_json::from_str(&text)
+                    .map_err(|error| Error(format!("invalid DuckDB JSON result: {error}")))?,
+            );
+        }
+        Ok(result)
+    }
+
+    pub fn run(&self, query: &str) -> Result<Vec<Value>> {
+        self.execute(&self.plan(query)?)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Format {
+    Csv,
+    Json,
+    Parquet,
+}
+
+impl Format {
+    fn of(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "csv" => Some(Self::Csv),
+            "json" | "jsonl" | "ndjson" => Some(Self::Json),
+            "parquet" | "pq" => Some(Self::Parquet),
+            _ => None,
+        }
+    }
+}
+
+fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error {
+    let path = PathBuf::from(path);
+    move |error| Error(format!("{}: {error}", path.display()))
+}
+
+fn duckdb_error(error: duckdb::Error) -> Error {
+    Error(format!("DuckDB: {error}"))
+}
+
+fn literal_glob(path: &str) -> String {
+    let mut output = String::new();
+    for ch in path.chars() {
+        match ch {
+            '[' => output.push_str("[[]"),
+            '*' => output.push_str("[*]"),
+            '?' => output.push_str("[?]"),
+            _ => output.push(ch),
+        }
+    }
+    output
+}
+
+fn arrow_field(field: &duckdb::arrow::datatypes::Field) -> Result<Field> {
+    Ok(Field::new(
+        field.name(),
+        arrow_type(field.data_type())
+            .map_err(|error| Error(format!("field {:?}: {error}", field.name())))?,
+    ))
+}
+
+fn arrow_type(ty: &DataType) -> Result<Type> {
+    use DataType::*;
+    let kind = match ty {
+        Null => Kind::Null,
+        Boolean => Kind::Boolean,
+        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Kind::Integer,
+        Float16 | Float32 | Float64 | Decimal128(..) | Decimal256(..) => Kind::Decimal,
+        Utf8 | LargeUtf8 | Utf8View => Kind::String,
+        List(item)
+        | ListView(item)
+        | LargeList(item)
+        | LargeListView(item)
+        | FixedSizeList(item, _) => {
+            return Ok(Type::list(arrow_type(item.data_type())?, true));
+        }
+        Struct(fields) => Kind::Object(
+            fields
+                .iter()
+                .map(|field| arrow_field(field))
+                .collect::<Result<_>>()?,
+        ),
+        _ => return error(format!("unsupported file data type {ty}")),
+    };
+    Ok(Type::new(kind, true))
+}
+
+fn validate_schema(schema: &[Field]) -> Result<()> {
+    if schema.is_empty() {
+        return error("DuckDB requires at least one field in a record");
+    }
+    let mut names = BTreeSet::new();
+    for field in schema {
+        if field.name.is_empty() || field.name.contains('\0') {
+            return error(format!("unsupported DuckDB field name {:?}", field.name));
+        }
+        if !names.insert(field.name.to_ascii_lowercase()) {
+            return error(format!(
+                "DuckDB cannot represent case-colliding fields such as {:?}",
+                field.name
+            ));
+        }
+        validate_type(&field.ty)?;
+    }
+    Ok(())
+}
+
+fn validate_type(ty: &Type) -> Result<()> {
+    match &ty.kind {
+        Kind::Object(fields) => validate_schema(fields),
+        Kind::List(element) => validate_type(element),
+        _ => Ok(()),
+    }
+}
+
+fn validate_plan(plan: &Plan) -> Result<()> {
+    use crate::plan::Relation::*;
+    validate_schema(&plan.schema)?;
+    match &plan.node {
+        Scan(_) => Ok(()),
+        Named { input, .. } => validate_plan(input),
+        Filter { input, .. }
+        | Project { input, .. }
+        | Unnest { input, .. }
+        | Aggregate { input, .. }
+        | Distinct(input) => validate_plan(input),
+        Join { left, right, .. } => {
+            validate_plan(left)?;
+            validate_plan(right)
+        }
+    }
+}

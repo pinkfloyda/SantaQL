@@ -1,0 +1,9 @@
+Product
+| filter active
+| group { category } {
+    products: count(),
+    units: sum(stock),
+    leastStock: min(stock),
+    mostStock: max(stock),
+    skus: collect(sku, stock),
+}

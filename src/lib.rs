@@ -1,4 +1,6 @@
 mod bind;
+#[cfg(feature = "duckdb-backend")]
+pub mod duckdb_backend;
 pub use bind::compile;
 mod parser;
 pub mod plan;

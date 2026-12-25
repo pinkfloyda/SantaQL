@@ -1,0 +1,4 @@
+Order
+| unnest lineItems as item
+| left join Product [p] on item.sku == p.sku and p.active
+{ orderId: id, sku: item.sku, category: p.category, stock: p.stock }

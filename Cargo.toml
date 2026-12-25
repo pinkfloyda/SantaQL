@@ -11,7 +11,12 @@ duckdb-backend = ["dep:duckdb", "dep:serde_json"]
 
 [dependencies]
 duckdb = { version = "=1.4.5", features = ["bundled", "json", "parquet"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1", features = ["arbitrary_precision"], optional = true }
 
 [profile.dev]
 debug = 0
+
+[[bin]]
+name = "santaql"
+path = "src/main.rs"
+required-features = ["duckdb-backend"]

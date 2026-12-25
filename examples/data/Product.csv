@@ -1,0 +1,5 @@
+sku,category,stock,active
+A,Hardware,10,true
+A,Hardware,3,true
+B,Books,0,false
+C,Books,8,true

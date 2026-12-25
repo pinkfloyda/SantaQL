@@ -1,0 +1,10 @@
+Order [o] {
+    id,
+    customerName: customer.name,
+    lineItems [li] {
+        sku,
+        orderedValue: li.price * li.qty,
+        shipmentQuantities: shipments.qty,
+        orderId: o.id,
+    },
+}

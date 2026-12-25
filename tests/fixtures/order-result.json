@@ -1,0 +1,11 @@
+[
+  {
+    "id": "O1",
+    "customerName": "Ada",
+    "lineItems": [
+      {"sku": "A", "orderedValue": 50, "shipmentQuantities": [2, 3], "orderId": "O1"},
+      {"sku": "B", "orderedValue": 20, "shipmentQuantities": [], "orderId": "O1"}
+    ]
+  },
+  {"id": "O2", "customerName": null, "lineItems": []}
+]

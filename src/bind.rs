@@ -1,0 +1,561 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use crate::{
+    Error, Result, error,
+    parser::{self, Alias, Stage, Value},
+    plan::*,
+};
+
+pub fn compile(query: &str, catalog: &Catalog) -> Result<Plan> {
+    let document = parser::parse(query)?;
+    let mut binder = Binder {
+        catalog,
+        named: BTreeMap::new(),
+        next: 0,
+    };
+    for (name, query) in document.bindings {
+        if binder.named.contains_key(&name) || catalog.contains_key(&name) {
+            return error(format!("relation name {name:?} is already defined"));
+        }
+        let plan = Arc::new(binder.query(query)?);
+        binder.named.insert(name, plan);
+    }
+    binder.query(document.result)
+}
+
+struct Binder<'a> {
+    catalog: &'a Catalog,
+    named: BTreeMap<String, Arc<Plan>>,
+    next: u32,
+}
+
+#[derive(Clone)]
+struct Scope {
+    row: Expr,
+    aliases: BTreeMap<String, Expr>,
+}
+
+impl Scope {
+    fn new(row: Expr) -> Self {
+        Self {
+            row,
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    fn with_row(&self, row: Expr) -> Self {
+        Self {
+            row,
+            aliases: self.aliases.clone(),
+        }
+    }
+
+    fn bind(&mut self, name: String, value: Expr) -> Result<()> {
+        if self.aliases.contains_key(&name) || object_field(&self.row.ty, &name).is_some() {
+            return error(format!(
+                "alias {name:?} conflicts with an input field or active alias"
+            ));
+        }
+        self.aliases.insert(name, value);
+        Ok(())
+    }
+
+    fn name(&self, name: &str, direct: bool) -> Result<Expr> {
+        let alias = self.aliases.get(name);
+        if let Some(field) = object_field(&self.row.ty, name) {
+            if alias.is_some() {
+                return error(format!("ambiguous field or enclosing alias {name:?}"));
+            }
+            return Ok(Expr::field(self.row.clone(), field));
+        }
+        if !direct && let Some(alias) = alias {
+            return Ok(alias.clone());
+        }
+        error(format!("unknown input field or alias {name:?}"))
+    }
+}
+
+fn object_field<'a>(ty: &'a Type, name: &str) -> Option<&'a Field> {
+    let Kind::Object(fields) = &ty.kind else {
+        return None;
+    };
+    fields.iter().find(|field| field.name == name)
+}
+
+fn checked_fields(names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        let name = name.as_ref();
+        if !seen.insert(name.to_owned()) {
+            return error(format!("duplicate output field {name:?}"));
+        }
+    }
+    Ok(())
+}
+
+impl Binder<'_> {
+    fn allocate(&mut self) -> Binding {
+        let binding = Binding(self.next);
+        self.next += 1;
+        binding
+    }
+
+    fn source(&self, name: &str) -> Result<Plan> {
+        if let Some(plan) = self.named.get(name) {
+            return Ok(Plan {
+                schema: plan.schema.clone(),
+                node: Relation::Named {
+                    name: name.into(),
+                    input: plan.clone(),
+                },
+            });
+        }
+        let schema = self
+            .catalog
+            .get(name)
+            .ok_or_else(|| Error(format!("unknown relation {name:?}")))?;
+        Ok(Plan::scan(name, schema.clone()))
+    }
+
+    fn query(&mut self, query: parser::Query) -> Result<Plan> {
+        let mut plan = self.source(&query.source)?;
+        let mut alias = query.alias;
+        if let Some(name) = &alias
+            && plan.schema.iter().any(|field| field.name == *name)
+        {
+            return error(format!("row alias {name:?} conflicts with an input field"));
+        }
+        for stage in query.stages {
+            if matches!(stage, Stage::Distinct) {
+                plan = Plan {
+                    schema: plan.schema.clone(),
+                    node: Relation::Distinct(Box::new(plan)),
+                };
+                continue;
+            }
+            let row = self.allocate();
+            let mut scope = Scope::new(Expr::reference(
+                row,
+                Type::object(plan.schema.clone(), false),
+            ));
+            if let Some(name) = &alias {
+                scope.bind(name.clone(), scope.row.clone())?;
+            }
+            plan = match stage {
+                Stage::Project(fields) => {
+                    alias = None;
+                    plan.project(row, self.fields(fields, &scope)?)
+                }
+                Stage::Filter(predicate) => {
+                    let predicate = self.value(predicate, &scope)?;
+                    boolean(&predicate.ty)?;
+                    plan.filter(row, predicate)
+                }
+                Stage::Join {
+                    kind,
+                    source,
+                    alias: right_name,
+                    on,
+                } => {
+                    alias = None;
+                    let right = self.source(&source)?;
+                    let right_row = self.allocate();
+                    scope.bind(
+                        right_name.clone(),
+                        Expr::reference(right_row, Type::object(right.schema.clone(), false)),
+                    )?;
+                    let on = self.value(on, &scope)?;
+                    boolean(&on.ty)?;
+                    let mut schema = plan.schema.clone();
+                    schema.push(Field::new(
+                        &right_name,
+                        Type::object(right.schema.clone(), kind == JoinKind::Left),
+                    ));
+                    Plan {
+                        schema,
+                        node: Relation::Join {
+                            left: Box::new(plan),
+                            right: Box::new(right),
+                            left_row: row,
+                            right_row,
+                            right_name,
+                            kind,
+                            on,
+                        },
+                    }
+                }
+                Stage::Unnest { list, name } => {
+                    alias = None;
+                    let list = self.value(list, &scope)?;
+                    let Kind::List(element) = &list.ty.kind else {
+                        return error(format!("unnest requires a List, found {}", list.ty));
+                    };
+                    checked_fields(
+                        plan.schema
+                            .iter()
+                            .map(|field| field.name.as_str())
+                            .chain([name.as_str()]),
+                    )?;
+                    let mut schema = plan.schema.clone();
+                    schema.push(Field::new(&name, (**element).clone()));
+                    Plan {
+                        schema,
+                        node: Relation::Unnest {
+                            input: Box::new(plan),
+                            row,
+                            list,
+                            name,
+                        },
+                    }
+                }
+                Stage::Aggregate { keys, values } => {
+                    alias = None;
+                    let keys = if keys.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.fields(keys, &scope)?
+                    };
+                    let aggregates = self.aggregates(values, &scope)?;
+                    checked_fields(
+                        keys.iter()
+                            .map(|key| key.name.as_str())
+                            .chain(aggregates.iter().map(|value| value.name.as_str())),
+                    )?;
+                    let mut schema = schema(&keys);
+                    schema.extend(
+                        aggregates
+                            .iter()
+                            .map(|value| Field::new(&value.name, value.ty.clone())),
+                    );
+                    Plan {
+                        schema,
+                        node: Relation::Aggregate {
+                            input: Box::new(plan),
+                            row,
+                            keys,
+                            aggregates,
+                        },
+                    }
+                }
+                Stage::Distinct => unreachable!("handled before binding the row"),
+            };
+        }
+        Ok(plan)
+    }
+
+    fn fields(&mut self, fields: Vec<parser::Field>, scope: &Scope) -> Result<Vec<NamedExpr>> {
+        let mut result = Vec::new();
+        for field in fields {
+            match field {
+                parser::Field::Named(name, value) => {
+                    result.push(NamedExpr::new(name, self.value(value, scope)?))
+                }
+                parser::Field::Direct(name, projection) => {
+                    let value = scope.name(&name, true)?;
+                    let expr = match projection {
+                        Some((alias, fields)) => self.projection(value, alias, fields, scope)?,
+                        None => value,
+                    };
+                    result.push(NamedExpr::new(name, expr));
+                }
+                parser::Field::Spread(value) => {
+                    let value = self.value(value, scope)?;
+                    let Kind::Object(fields) = &value.ty.kind else {
+                        return error(format!("spread requires an Object, found {}", value.ty));
+                    };
+                    result.extend(fields.iter().map(|field| {
+                        NamedExpr::new(&field.name, Expr::field(value.clone(), field))
+                    }));
+                }
+            }
+        }
+        if result.is_empty() {
+            return error("projection emits no fields");
+        }
+        checked_fields(result.iter().map(|field| &field.name))?;
+        Ok(result)
+    }
+
+    fn projection(
+        &mut self,
+        value: Expr,
+        alias: Option<Alias>,
+        fields: Vec<parser::Field>,
+        scope: &Scope,
+    ) -> Result<Expr> {
+        let element = match &value.ty.kind {
+            Kind::List(element) => Some((**element).clone()),
+            _ => None,
+        };
+        if let Some(alias) = &alias
+            && alias.element != element.is_some()
+        {
+            return error(
+                "use [alias] for a List element and a plain alias for a singular receiver",
+            );
+        }
+        let item = self.allocate();
+        let reference = Expr::reference(item, element.clone().unwrap_or_else(|| value.ty.clone()));
+        let mut child = scope.with_row(reference.clone());
+        if let Some(alias) = alias {
+            child.bind(alias.name, reference)?;
+        }
+        let body = Expr::object(self.fields(fields, &child)?);
+        Ok(if element.is_some() {
+            Expr::map(value, item, body)
+        } else {
+            Expr::construct(value, item, body)
+        })
+    }
+
+    fn dot(&mut self, value: Expr, name: &str) -> Result<Expr> {
+        if let Kind::List(element) = &value.ty.kind {
+            let item = self.allocate();
+            let reference = Expr::reference(item, (**element).clone());
+            let body = self.dot(reference, name)?;
+            return Ok(Expr::map(value, item, body));
+        }
+        if let Some(field) = object_field(&value.ty, name).cloned() {
+            return Ok(Expr::field(value, &field));
+        }
+        error(format!("cannot resolve field {name:?} on {}", value.ty))
+    }
+
+    fn value(&mut self, value: Value, scope: &Scope) -> Result<Expr> {
+        match value {
+            Value::Literal(value) => Ok(Expr::literal(value)),
+            Value::Name(name) => scope.name(&name, false),
+            Value::Dot(value, name) => {
+                let value = self.value(*value, scope)?;
+                self.dot(value, &name)
+            }
+            Value::Unary(operator, value) => unary(operator, self.value(*value, scope)?),
+            Value::Binary(operator, left, right) => binary(
+                operator,
+                self.value(*left, scope)?,
+                self.value(*right, scope)?,
+            ),
+            Value::Project(value, alias, fields) => {
+                let value = self.value(*value, scope)?;
+                self.projection(value, alias, fields, scope)
+            }
+            Value::Object(fields) => Ok(Expr::object(self.fields(fields, scope)?)),
+            Value::List(values) => {
+                let items: Vec<_> = values
+                    .into_iter()
+                    .map(|value| self.value(value, scope))
+                    .collect::<Result<_>>()?;
+                let mut element: Option<Type> = None;
+                for item in &items {
+                    element = Some(match element {
+                        Some(existing) => common_type(&existing, &item.ty)?,
+                        None => item.ty.clone(),
+                    });
+                }
+                Ok(Expr::new(
+                    Type::list(
+                        element.unwrap_or_else(|| Type::new(Kind::Null, true)),
+                        false,
+                    ),
+                    Expression::List(items),
+                ))
+            }
+            Value::Call(name, args) => self.call(&name, args, scope),
+        }
+    }
+
+    fn call(&mut self, name: &str, args: Vec<Value>, scope: &Scope) -> Result<Expr> {
+        if !matches!(name, "flatten" | "length") {
+            return error(format!("unknown value function {name:?}"));
+        }
+        let [arg] =
+            <[_; 1]>::try_from(args).map_err(|_| Error(format!("{name} requires one argument")))?;
+        let arg = self.value(arg, scope)?;
+        match (name, &arg.ty.kind) {
+            ("flatten", Kind::List(inner)) => {
+                let Kind::List(element) = &inner.kind else {
+                    return error(format!(
+                        "flatten requires a List of Lists, found {}",
+                        arg.ty
+                    ));
+                };
+                let mut element = (**element).clone();
+                element.nullable |= inner.nullable;
+                Ok(Expr::new(
+                    Type::list(element, arg.ty.nullable),
+                    Expression::Flatten(Box::new(arg)),
+                ))
+            }
+            ("length", Kind::List(_) | Kind::String) => Ok(Expr::new(
+                Type::new(Kind::Integer, arg.ty.nullable),
+                Expression::Length(Box::new(arg)),
+            )),
+            _ => error(format!("{name} does not accept {}", arg.ty)),
+        }
+    }
+
+    fn aggregates(
+        &mut self,
+        fields: Vec<parser::Field>,
+        scope: &Scope,
+    ) -> Result<Vec<NamedAggregate>> {
+        fields.into_iter().map(|field| {
+            let parser::Field::Named(name, Value::Call(function, args)) = field else {
+                return error("aggregate fields must use the form name: function(arguments)");
+            };
+            let function = match function.as_str() {
+                "count" => Aggregate::Count,
+                "sum" => Aggregate::Sum,
+                "avg" => Aggregate::Avg,
+                "min" => Aggregate::Min,
+                "max" => Aggregate::Max,
+                "collect" => Aggregate::Collect,
+                _ => return error(format!("unknown aggregate {function:?}")),
+            };
+            let mut args = args.into_iter();
+            let argument = args.next().map(|value| self.value(value, scope)).transpose()?;
+            let order_by: Vec<_> = args.map(|value| self.value(value, scope)).collect::<Result<_>>()?;
+            let ty = match (function, &argument, order_by.is_empty()) {
+                (Aggregate::Count, _, true) => Type::new(Kind::Integer, false),
+                (Aggregate::Sum, Some(arg), true) if arg.ty.numeric() => arg.ty.clone().optional(),
+                (Aggregate::Avg, Some(arg), true) if arg.ty.numeric() => Type::new(Kind::Decimal, true),
+                (Aggregate::Min | Aggregate::Max, Some(arg), true) if matches!(arg.ty.kind, Kind::Integer | Kind::Decimal | Kind::String) => arg.ty.clone().optional(),
+                (Aggregate::Collect, Some(arg), false) => Type::list(arg.ty.clone(), false),
+                _ => return error("invalid aggregate arguments; collect(value, order_key, ...) requires an explicit order key"),
+            };
+            Ok(NamedAggregate { name, ty, function, argument, order_by })
+        }).collect()
+    }
+}
+
+fn common_type(left: &Type, right: &Type) -> Result<Type> {
+    let nullable = left.nullable || right.nullable;
+    let kind = match (&left.kind, &right.kind) {
+        (Kind::Null, kind) | (kind, Kind::Null) => kind.clone(),
+        (Kind::Integer, Kind::Decimal) | (Kind::Decimal, Kind::Integer) => Kind::Decimal,
+        (Kind::List(left), Kind::List(right)) => Kind::List(Box::new(common_type(left, right)?)),
+        (Kind::Object(left), Kind::Object(right))
+            if left.len() == right.len()
+                && left.iter().zip(right).all(|(l, r)| l.name == r.name) =>
+        {
+            Kind::Object(
+                left.iter()
+                    .zip(right)
+                    .map(|(l, r)| Ok(Field::new(&l.name, common_type(&l.ty, &r.ty)?)))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        (left, right) if left == right => left.clone(),
+        _ => return error(format!("incompatible value types {left} and {right}")),
+    };
+    Ok(Type::new(kind, nullable))
+}
+
+fn boolean(ty: &Type) -> Result<()> {
+    if matches!(ty.kind, Kind::Boolean | Kind::Null) {
+        Ok(())
+    } else {
+        error(format!("expected a Boolean, found {ty}"))
+    }
+}
+
+fn unary(operator: Unary, operand: Expr) -> Result<Expr> {
+    let ty = match operator {
+        Unary::Not => {
+            boolean(&operand.ty)?;
+            Type::new(Kind::Boolean, operand.ty.nullable)
+        }
+        Unary::IsNull | Unary::IsNotNull => Type::new(Kind::Boolean, false),
+        Unary::Plus | Unary::Minus => {
+            if !operand.ty.numeric() && operand.ty.kind != Kind::Null {
+                return error(format!(
+                    "unary arithmetic requires a number, found {}",
+                    operand.ty
+                ));
+            }
+            operand.ty.clone()
+        }
+    };
+    let expr = Expr::new(ty, Expression::Unary(operator, Box::new(operand)));
+    integer_constant(&expr)?;
+    Ok(expr)
+}
+
+fn binary(operator: Binary, left: Expr, right: Expr) -> Result<Expr> {
+    use Binary::*;
+    let nullable = left.ty.nullable || right.ty.nullable;
+    let common = || common_type(&left.ty, &right.ty);
+    let ty = match operator {
+        And | Or => {
+            boolean(&left.ty)?;
+            boolean(&right.ty)?;
+            Type::new(Kind::Boolean, nullable)
+        }
+        Eq | Ne | Lt | Le | Gt | Ge => {
+            let compatible = common()?;
+            if !(matches!(
+                compatible.kind,
+                Kind::Null | Kind::String | Kind::Integer | Kind::Decimal
+            ) || compatible.kind == Kind::Boolean && matches!(operator, Eq | Ne))
+            {
+                return error(format!("cannot compare values of type {compatible}"));
+            }
+            Type::new(Kind::Boolean, nullable)
+        }
+        Add if common()?.kind == Kind::String => Type::new(Kind::String, nullable),
+        Add | Sub | Mul | Div | Quotient | Remainder => {
+            let common = common()?;
+            if !common.numeric() && common.kind != Kind::Null {
+                return error(format!("arithmetic requires numbers, found {common}"));
+            }
+            if matches!(operator, Quotient | Remainder) && common.kind == Kind::Decimal {
+                return error("integer quotient and remainder require Integer operands");
+            }
+            let kind = match (operator, common.kind) {
+                (Div, _) => Kind::Decimal,
+                (_, Kind::Null) => Kind::Integer,
+                (_, kind) => kind,
+            };
+            Type::new(kind, nullable)
+        }
+    };
+    let expr = Expr::new(
+        ty,
+        Expression::Binary(operator, Box::new(left), Box::new(right)),
+    );
+    integer_constant(&expr)?;
+    Ok(expr)
+}
+
+// Recognize literal overflow without folding values or raising runtime division errors.
+fn integer_constant(expr: &Expr) -> Result<Option<i64>> {
+    use Binary::*;
+    let overflow = || Error("Integer constant overflows signed 64-bit range".into());
+    match &expr.node {
+        Expression::Literal(Literal::Integer(value)) => Ok(Some(*value)),
+        Expression::Unary(Unary::Minus, value) => integer_constant(value)?
+            .map(|value| value.checked_neg().ok_or_else(overflow))
+            .transpose(),
+        Expression::Unary(Unary::Plus, value) => integer_constant(value),
+        Expression::Binary(operator @ (Add | Sub | Mul | Quotient | Remainder), left, right) => {
+            let (Some(left), Some(right)) = (integer_constant(left)?, integer_constant(right)?)
+            else {
+                return Ok(None);
+            };
+            let result = match operator {
+                Add => left.checked_add(right),
+                Sub => left.checked_sub(right),
+                Mul => left.checked_mul(right),
+                Quotient | Remainder if right == 0 => return Ok(None),
+                Quotient => left.checked_div(right),
+                Remainder => Some((i128::from(left) % i128::from(right)) as i64),
+                _ => unreachable!(),
+            };
+            Ok(Some(result.ok_or_else(overflow)?))
+        }
+        _ => Ok(None),
+    }
+}

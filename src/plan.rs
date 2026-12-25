@@ -1,6 +1,6 @@
 //! Engine-independent data types, resolved expressions, and relation operators.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 pub type Schema = Vec<Field>;
 pub type Catalog = BTreeMap<String, Schema>;
@@ -274,6 +274,10 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Relation {
     Scan(String),
+    Named {
+        name: String,
+        input: Arc<Plan>,
+    },
     Filter {
         input: Box<Plan>,
         row: Binding,
@@ -408,6 +412,10 @@ impl Plan {
                 "Scan {name:?} -> Bag<{}>",
                 Type::object(self.schema.clone(), false)
             ),
+            Relation::Named { name, input } => {
+                writeln!(f, "Named {name:?}")?;
+                input.explain(f, depth + 1)
+            }
             Relation::Filter {
                 input,
                 row,

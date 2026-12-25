@@ -1,3 +1,6 @@
+mod bind;
+pub use bind::compile;
+mod parser;
 pub mod plan;
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -45,8 +45,43 @@ fn binding_errors_are_detected_without_input_rows() {
         ),
         ("Order { x: false and id }", "expected a Boolean"),
         ("Order.lineItems", "expected a pipeline stage"),
+        ("Order | limit -1", "requires a nonnegative integer"),
+        (
+            "Order { x: 999999999999999999999999999999.0 }",
+            "Decimal literal is out of range",
+        ),
     ] {
         let error = santaql::compile(query, &catalog).expect_err(query);
         assert!(error.to_string().contains(expected), "{query}: {error}");
     }
+}
+
+#[test]
+fn an_inner_field_can_make_an_outer_alias_reference_ambiguous() {
+    use santaql::plan::*;
+    let mut catalog = common::order_catalog();
+    let order = catalog.get_mut("Order").unwrap();
+    let Kind::List(items) = &mut order
+        .iter_mut()
+        .find(|field| field.name == "lineItems")
+        .unwrap()
+        .ty
+        .kind
+    else {
+        panic!("expected List")
+    };
+    let Kind::Object(fields) = &mut items.kind else {
+        panic!("expected Object")
+    };
+    fields.push(Field::new(
+        "o",
+        Type::object(vec![Field::new("id", Type::new(Kind::String, false))], true),
+    ));
+    assert!(santaql::compile("Order [o] { lineItems { sku } }", &catalog).is_ok());
+    let error = santaql::compile("Order [o] { lineItems { key: o.id } }", &catalog).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ambiguous field or enclosing alias")
+    );
 }

@@ -109,7 +109,7 @@ fn run() -> Result<()> {
             writeln!(output).map_err(|error| Error(error.to_string()))?;
         }
         Output::Plan => print!("{plan}"),
-        Output::Sql => println!("{};", database.sql(&plan)?),
+        Output::Sql => println!("{}", database.sql_script(&plan)?),
     }
     Ok(())
 }

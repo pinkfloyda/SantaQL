@@ -17,6 +17,7 @@ pub(super) fn data_type(ty: &Type) -> String {
         Kind::Integer => "BIGINT".into(),
         Kind::Decimal => "DECIMAL(38,9)".into(),
         Kind::List(element) => format!("{}[]", data_type(element)),
+        Kind::Object(fields) if fields.is_empty() => "JSON".into(),
         Kind::Object(fields) => {
             let fields = fields
                 .iter()
@@ -57,11 +58,16 @@ pub(super) fn lower(plan: &Plan, sources: &BTreeMap<String, String>) -> Result<S
         named: BTreeMap::new(),
         next_local: 0,
     };
-    let result = translator.relation(plan)?;
-    Ok(format!(
-        "WITH\n{}\nSELECT * FROM {result}",
-        translator.stages.join(",\n")
-    ))
+    let result = match &plan.node {
+        Relation::Order {
+            input,
+            row,
+            keys,
+            limit,
+        } => translator.order(input, *row, keys, *limit)?,
+        _ => format!("SELECT * FROM {}", translator.relation(plan)?),
+    };
+    Ok(format!("WITH\n{}\n{result}", translator.stages.join(",\n")))
 }
 
 struct Translator<'a> {
@@ -119,7 +125,9 @@ impl Translator<'_> {
                 let relation = self.relation(input)?;
                 let scope = Scope::from([(*row, Reference::Row("q", &input.schema))]);
                 let predicate = self.expr(predicate, &scope)?;
-                format!("SELECT q.* FROM {relation} AS q WHERE ({predicate}) IS TRUE")
+                format!(
+                    "SELECT q.* FROM {relation} AS q WHERE CAST(({predicate}) AS BOOLEAN) IS TRUE"
+                )
             }
             Relation::Project { input, row, fields } => {
                 let relation = self.relation(input)?;
@@ -152,7 +160,7 @@ impl Translator<'_> {
                 format!(
                     "SELECT q.*, r.santa_row AS {} FROM {left_relation} AS q \
                      {join} (SELECT {right_record} AS santa_row FROM {right_relation} AS source_row) AS r \
-                     ON ({on}) IS TRUE",
+                     ON CAST(({on}) AS BOOLEAN) IS TRUE",
                     ident(right_name),
                 )
             }
@@ -198,8 +206,48 @@ impl Translator<'_> {
                 let relation = self.relation(input)?;
                 format!("SELECT DISTINCT * FROM {relation}")
             }
+            Relation::Order {
+                input,
+                row,
+                keys,
+                limit,
+            } => self.order(input, *row, keys, *limit)?,
+            Relation::Limit { input, count } => {
+                let relation = self.relation(input)?;
+                format!("SELECT * FROM {relation} LIMIT {count}")
+            }
         };
         Ok(self.materialize(select))
+    }
+
+    fn order(
+        &mut self,
+        input: &Plan,
+        row: Binding,
+        keys: &[OrderKey],
+        limit: Option<u64>,
+    ) -> Result<String> {
+        let relation = self.relation(input)?;
+        let scope = Scope::from([(row, Reference::Row("q", &input.schema))]);
+        let mut ordering = Vec::new();
+        for key in keys {
+            let direction = if key.descending { "DESC" } else { "ASC" };
+            ordering.push(format!(
+                "{} {direction} NULLS LAST",
+                self.expr(&key.expr, &scope)?
+            ));
+        }
+        ordering.extend(
+            input
+                .schema
+                .iter()
+                .map(|field| format!("q.{} ASC NULLS LAST", ident(&field.name))),
+        );
+        let limit = limit.map_or_else(String::new, |count| format!(" LIMIT {count}"));
+        Ok(format!(
+            "SELECT q.* FROM {relation} AS q ORDER BY {}{limit}",
+            ordering.join(", ")
+        ))
     }
 
     fn fields(
@@ -280,19 +328,42 @@ impl Translator<'_> {
                 format!("struct_extract({receiver}, {})", string(name))
             }
             Expression::Unary(operator, input) => {
-                let input = self.expr(input, scope)?;
+                let mut value = self.expr(input, scope)?;
+                if input.ty.kind == Kind::Null
+                    && matches!(operator, Unary::Plus | Unary::Minus | Unary::Not)
+                {
+                    value = cast(&value, &expr.ty);
+                }
                 match operator {
-                    Unary::Plus => input,
-                    Unary::Minus => format!("(-({input}))"),
-                    Unary::Not => format!("(NOT ({input}))"),
-                    Unary::IsNull => format!("(({input}) IS NULL)"),
-                    Unary::IsNotNull => format!("(({input}) IS NOT NULL)"),
+                    Unary::Plus => value,
+                    Unary::Minus => format!("(-({value}))"),
+                    Unary::Not => format!("(NOT ({value}))"),
+                    Unary::IsNull => format!("(({value}) IS NULL)"),
+                    Unary::IsNotNull => format!("(({value}) IS NOT NULL)"),
                 }
             }
             Expression::Binary(operator, left, right) => {
-                let left = self.expr(left, scope)?;
-                let right = self.expr(right, scope)?;
-                self.binary(*operator, &left, &right, &expr.ty)
+                let left_sql = self.expr(left, scope)?;
+                let right_sql = self.expr(right, scope)?;
+                let fallback = Type::new(Kind::Integer, true);
+                let null_type = match operator {
+                    Binary::And | Binary::Or => &expr.ty,
+                    _ if left.ty.kind != Kind::Null => &left.ty,
+                    _ if right.ty.kind != Kind::Null => &right.ty,
+                    _ if expr.ty.numeric() => &expr.ty,
+                    _ => &fallback,
+                };
+                let left_sql = if left.ty.kind == Kind::Null {
+                    cast(&left_sql, null_type)
+                } else {
+                    left_sql
+                };
+                let right_sql = if right.ty.kind == Kind::Null {
+                    cast(&right_sql, null_type)
+                } else {
+                    right_sql
+                };
+                self.binary(*operator, &left_sql, &right_sql, &expr.ty)
             }
             Expression::Object(fields) => {
                 format!("struct_pack({})", self.fields(fields, scope, ":=")?)

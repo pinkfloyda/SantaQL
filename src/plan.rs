@@ -310,6 +310,22 @@ pub enum Relation {
         aggregates: Vec<NamedAggregate>,
     },
     Distinct(Box<Plan>),
+    Order {
+        input: Box<Plan>,
+        row: Binding,
+        keys: Vec<OrderKey>,
+        limit: Option<u64>,
+    },
+    Limit {
+        input: Box<Plan>,
+        count: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderKey {
+    pub expr: Expr,
+    pub descending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,6 +514,27 @@ impl Plan {
             }
             Relation::Distinct(input) => {
                 writeln!(f, "Distinct")?;
+                input.explain(f, depth + 1)
+            }
+            Relation::Order {
+                input,
+                row,
+                keys,
+                limit,
+            } => {
+                write!(f, "Order {row} by ")?;
+                comma(f, keys, |f, key| {
+                    let direction = if key.descending { "desc" } else { "asc" };
+                    write!(f, "{} {direction}", key.expr)
+                })?;
+                if let Some(count) = limit {
+                    write!(f, " limit {count}")?;
+                }
+                writeln!(f)?;
+                input.explain(f, depth + 1)
+            }
+            Relation::Limit { input, count } => {
+                writeln!(f, "Limit {count}")?;
                 input.explain(f, depth + 1)
             }
         }

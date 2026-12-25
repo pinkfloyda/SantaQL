@@ -35,6 +35,11 @@ pub(crate) enum Stage {
         values: Vec<Field>,
     },
     Distinct,
+    Order {
+        keys: Vec<(Value, bool)>,
+        limit: Option<u64>,
+    },
+    Limit(u64),
 }
 
 #[derive(Clone, Debug)]
@@ -290,6 +295,31 @@ impl Parser {
         if self.eat_keyword("distinct") {
             return Ok(Stage::Distinct);
         }
+        if self.eat_keyword("order") {
+            self.expect_keyword("by")?;
+            let mut keys = Vec::new();
+            loop {
+                let key = self.value(0, false)?;
+                let descending = self.eat_keyword("desc");
+                if !descending {
+                    self.eat_keyword("asc");
+                }
+                keys.push((key, descending));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            let limit = if self.symbol(0, "|") && self.keyword(1, "limit") {
+                self.position += 2;
+                Some(self.limit()?)
+            } else {
+                None
+            };
+            return Ok(Stage::Order { keys, limit });
+        }
+        if self.eat_keyword("limit") {
+            return Ok(Stage::Limit(self.limit()?));
+        }
         if self.eat_keyword("unnest") {
             let list = self.value(0, false)?;
             self.expect_keyword("as")?;
@@ -316,8 +346,7 @@ impl Parser {
         } else if self.eat_keyword("join") {
             JoinKind::Inner
         } else {
-            return self
-                .fail("expected filter, join, left join, group, aggregate, unnest, or distinct");
+            return self.fail("expected filter, join, left join, group, aggregate, unnest, distinct, order, or limit");
         };
         let source = self.name()?;
         let alias = self
@@ -330,6 +359,17 @@ impl Parser {
             alias,
             on: self.value(0, false)?,
         })
+    }
+
+    fn limit(&mut self) -> Result<u64> {
+        let Token::Number(raw, false) = self.token(0) else {
+            return self.fail("limit requires a nonnegative integer");
+        };
+        let value = raw
+            .parse::<i64>()
+            .map_err(|_| Error("limit exceeds the signed 64-bit range".into()))?;
+        self.position += 1;
+        Ok(value as u64)
     }
 
     fn fields(&mut self) -> Result<Vec<Field>> {
@@ -455,9 +495,7 @@ impl Parser {
             }
             Token::Number(raw, decimal) => {
                 let literal = if decimal {
-                    if !raw.parse::<f64>().is_ok_and(f64::is_finite) {
-                        return self.fail("Decimal literal is out of range");
-                    }
+                    check_decimal_literal(&raw)?;
                     Literal::Decimal(raw)
                 } else {
                     Literal::Integer(
@@ -531,4 +569,22 @@ impl Parser {
             }
         }
     }
+}
+
+fn check_decimal_literal(literal: &str) -> Result<()> {
+    let (whole, fraction) = literal
+        .split_once('.')
+        .expect("decimal token contains a dot");
+    let whole = whole.trim_start_matches('0');
+    let rounds_out_of_range = whole.len() == 29
+        && whole.bytes().all(|digit| digit == b'9')
+        && fraction
+            .as_bytes()
+            .get(9)
+            .is_some_and(|digit| *digit >= b'5')
+        && fraction.as_bytes()[..9].iter().all(|digit| *digit == b'9');
+    if whole.len() > 29 || rounds_out_of_range {
+        return error("Decimal literal is out of range for precision 38 and scale 9");
+    }
+    Ok(())
 }

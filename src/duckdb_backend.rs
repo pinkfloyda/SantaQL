@@ -17,6 +17,10 @@ use crate::{
     plan::{Catalog, Field, Kind, Plan, Schema, Type},
 };
 
+const SESSION_SETTINGS: &str = "SET autoinstall_known_extensions = false;\n\
+SET autoload_known_extensions = false;\n\
+SET disabled_optimizers = 'cte_filter_pusher';";
+
 pub struct Database {
     connection: Connection,
     sources: BTreeMap<String, String>,
@@ -27,11 +31,7 @@ impl Database {
     pub fn new() -> Result<Self> {
         let connection = Connection::open_in_memory().map_err(duckdb_error)?;
         connection
-            .execute_batch(
-                "SET autoinstall_known_extensions = false; \
-             SET autoload_known_extensions = false; \
-             SET disabled_optimizers = 'cte_filter_pusher';",
-            )
+            .execute_batch(SESSION_SETTINGS)
             .map_err(duckdb_error)?;
         Ok(Self {
             connection,
@@ -93,7 +93,7 @@ impl Database {
         let (source, schema) = match format {
             Format::Csv => {
                 let source = format!(
-                    "read_csv_auto({filename}, header = true, sample_size = -1, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR'])"
+                    "read_csv_auto({filename}, header = true, sample_size = -1, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR'])"
                 );
                 let schema = self
                     .inspect(&source)
@@ -155,8 +155,12 @@ impl Database {
     }
 
     pub fn sql(&self, plan: &Plan) -> Result<String> {
-        validate_plan(plan)?;
+        validate_plan(plan, &mut BTreeSet::new())?;
         sql::lower(plan, &self.sources)
+    }
+
+    pub fn sql_script(&self, plan: &Plan) -> Result<String> {
+        Ok(format!("{SESSION_SETTINGS}\n{};", self.sql(plan)?))
     }
 
     pub fn execute(&self, plan: &Plan) -> Result<Vec<Value>> {
@@ -277,26 +281,29 @@ fn validate_schema(schema: &[Field]) -> Result<()> {
 
 fn validate_type(ty: &Type) -> Result<()> {
     match &ty.kind {
-        Kind::Object(fields) => validate_schema(fields),
+        Kind::Object(fields) if !fields.is_empty() => validate_schema(fields),
         Kind::List(element) => validate_type(element),
         _ => Ok(()),
     }
 }
 
-fn validate_plan(plan: &Plan) -> Result<()> {
+fn validate_plan<'a>(plan: &'a Plan, named: &mut BTreeSet<&'a str>) -> Result<()> {
     use crate::plan::Relation::*;
     validate_schema(&plan.schema)?;
     match &plan.node {
         Scan(_) => Ok(()),
-        Named { input, .. } => validate_plan(input),
+        Named { name, input } if named.insert(name) => validate_plan(input, named),
+        Named { .. } => Ok(()),
         Filter { input, .. }
         | Project { input, .. }
         | Unnest { input, .. }
         | Aggregate { input, .. }
-        | Distinct(input) => validate_plan(input),
+        | Distinct(input)
+        | Order { input, .. }
+        | Limit { input, .. } => validate_plan(input, named),
         Join { left, right, .. } => {
-            validate_plan(left)?;
-            validate_plan(right)
+            validate_plan(left, named)?;
+            validate_plan(right, named)
         }
     }
 }

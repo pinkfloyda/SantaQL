@@ -240,6 +240,33 @@ impl Binder<'_> {
                         },
                     }
                 }
+                Stage::Order { keys, limit } => {
+                    let keys = keys
+                        .into_iter()
+                        .map(|(value, descending)| {
+                            Ok(OrderKey {
+                                expr: self.value(value, &scope)?,
+                                descending,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Plan {
+                        schema: plan.schema.clone(),
+                        node: Relation::Order {
+                            input: Box::new(plan),
+                            row,
+                            keys,
+                            limit,
+                        },
+                    }
+                }
+                Stage::Limit(count) => Plan {
+                    schema: plan.schema.clone(),
+                    node: Relation::Limit {
+                        input: Box::new(plan),
+                        count,
+                    },
+                },
                 Stage::Distinct => unreachable!("handled before binding the row"),
             };
         }
@@ -476,7 +503,11 @@ fn unary(operator: Unary, operand: Expr) -> Result<Expr> {
                     operand.ty
                 ));
             }
-            operand.ty.clone()
+            if operand.ty.kind == Kind::Null {
+                Type::new(Kind::Integer, true)
+            } else {
+                operand.ty.clone()
+            }
         }
     };
     let expr = Expr::new(ty, Expression::Unary(operator, Box::new(operand)));

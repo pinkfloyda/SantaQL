@@ -236,3 +236,311 @@ fn flatten_and_unnest_retain_duplicates_and_null_elements() {
         &format!("SELECT id, unnest(vals) AS item FROM ({direct})"),
     );
 }
+
+#[test]
+fn guarded_division_and_three_valued_booleans_match_direct_sql() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    check(
+        &database,
+        "Product | filter stock != 0 and 10 / stock > 1 { sku, stock }",
+        vec![json!({"sku":"A","stock":3}), json!({"sku":"C","stock":8})],
+        &format!(
+            "SELECT sku, stock FROM {source} WHERE CASE WHEN stock = 0 THEN false ELSE 10 / stock > 1 END"
+        ),
+    );
+    let query = "Product { a: false and 1 / 0 > 1, b: true or 1 / 0 > 1, c: null and false, d: null or true, n: not null }";
+    check(
+        &database,
+        query,
+        vec![json!({"a":false,"b":true,"c":false,"d":true,"n":null}); 4],
+        &format!(
+            "SELECT CASE WHEN false THEN error('division by zero') ELSE false END AS a, \
+             CASE WHEN true THEN true ELSE error('division by zero') END AS b, \
+             NULL AND false AS c, NULL OR true AS d, NOT NULL AS n FROM {source}"
+        ),
+    );
+
+    let error = database
+        .run("Product | filter 10 / stock > 1 and stock != 0 { sku }")
+        .unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+    for query in [
+        "Product { ratio: 1 / stock, active } | filter active { ratio }",
+        "Product { ratio: null / (1 // stock) }",
+        "Product { q: 1 // stock }",
+        "Product { q: 1 % stock }",
+        "Product { overflow: stock + 9223372036854775807 }",
+    ] {
+        let error = database.run(query).expect_err(query);
+        assert!(
+            error.to_string().contains("division by zero")
+                || error.to_string().contains("Overflow"),
+            "{query}: {error}"
+        );
+    }
+    let reversed_sql = format!(
+        "SELECT CASE WHEN stock = 0 THEN error('division by zero') ELSE 10 / stock > 1 AND stock != 0 END FROM {source}"
+    );
+    let error = Connection::open_in_memory()
+        .unwrap()
+        .query_row(&reversed_sql, [], |row| row.get::<_, bool>(0))
+        .unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+}
+
+#[test]
+fn exact_literals_null_arithmetic_and_signed_remainders_match_direct_sql() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    let expected: Value = serde_json::from_str(
+        r#"{"decimal":2.625000000,"quotient":-3,"remainder":-1,"minRemainder":0,"absent":null}"#,
+    )
+    .unwrap();
+    check(
+        &database,
+        "Product { decimal: 10.5 / 4, quotient: -7 // 2, remainder: -7 % 2, minRemainder: -9223372036854775808 % -1, absent: null / stock }",
+        vec![expected; 4],
+        &format!(
+            "SELECT CAST(10.5 / 4 AS DECIMAL(38,9)) AS decimal, -7 // 2 AS quotient, -7 % 2 AS remainder, \
+             '-9223372036854775808'::HUGEINT % -1 AS minRemainder, NULL::DECIMAL(38,9) AS absent FROM {source}"
+        ),
+    );
+}
+
+#[test]
+fn nested_missing_fields_and_empty_inputs_use_the_declared_json_schema() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Special data's.json");
+    fs::write(
+        &path,
+        r#"[
+      {"id":"A","vendor":{},"items":[{"qty":2},{"qty":2},null],"text":"2001-02-03"},
+      {"id":"B","vendor":null,"items":[],"text":"200"},
+      {"id":"C","items":null},
+      {"id":"D","items":[{}]}
+    ]"#,
+    )
+    .unwrap();
+    fs::write(
+        path.with_extension("schema.json"),
+        r#"{
+      "id":"String","items":[{"qty":"Integer"}],"text":"String","vendor":{"name":"String"}
+    }"#,
+    )
+    .unwrap();
+    fs::write(temp.0.join("Empty.json"), "[]").unwrap();
+    fs::write(
+        temp.0.join("Empty.schema.json"),
+        r#"{"items":[{"qty":"Integer"}]}"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    assert_eq!(database.catalog().len(), 2);
+    let source = format!(
+        "read_json({}, columns = {{id:'VARCHAR', items:'STRUCT(qty BIGINT)[]', text:'VARCHAR', vendor:'STRUCT(name VARCHAR)'}})",
+        quote(&path),
+    );
+    check(
+        &database,
+        "`Special data's` { id, quantities: items.qty, vendor { name, value: 1 }, text }",
+        vec![
+            json!({"id":"A","quantities":[2,2,null],"vendor":{"name":null,"value":1},"text":"2001-02-03"}),
+            json!({"id":"B","quantities":[],"vendor":null,"text":"200"}),
+            json!({"id":"C","quantities":null,"vendor":null,"text":null}),
+            json!({"id":"D","quantities":[null],"vendor":null,"text":null}),
+        ],
+        &format!(
+            "SELECT id, list_transform(items, lambda i: i.qty) AS quantities, \
+             CASE WHEN vendor IS NULL THEN NULL ELSE struct_pack(name := vendor.name, value := 1) END AS vendor, text FROM {source}"
+        ),
+    );
+    check(
+        &database,
+        "Empty { quantities: items.qty }",
+        vec![],
+        &format!(
+            "SELECT list_transform(items, lambda i: i.qty) AS quantities FROM read_json({}, columns = {{items:'STRUCT(qty BIGINT)[]'}})",
+            quote(&temp.0.join("Empty.json"))
+        ),
+    );
+}
+
+#[test]
+fn null_only_and_empty_object_fields_survive_projection() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Data.json");
+    fs::write(&path, r#"[{"v":null,"o":{}},{"v":null,"o":null}]"#).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!(
+        "read_json({}, columns = {{v:'VARCHAR', o:'JSON'}})",
+        quote(&path)
+    );
+    check(
+        &database,
+        "Data { n: v + 1, m: -v, o, built: o { n: 1 } }",
+        vec![
+            json!({"n":null,"m":null,"o":{},"built":{"n":1}}),
+            json!({"n":null,"m":null,"o":null,"built":null}),
+        ],
+        &format!(
+            "SELECT NULL::BIGINT AS n, NULL::BIGINT AS m, o, CASE WHEN o IS NULL THEN NULL ELSE struct_pack(n := 1) END AS built FROM {source}"
+        ),
+    );
+}
+
+#[test]
+fn distinct_and_ordered_limit_match_direct_sql_including_row_order() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    let query = "Product { sku } | distinct | order by sku desc | limit 2";
+    let expected = [json!({"sku":"C"}), json!({"sku":"B"})];
+    let direct = format!("SELECT DISTINCT sku FROM {source} ORDER BY sku DESC NULLS LAST LIMIT 2");
+    assert_eq!(
+        sql_rows(&Connection::open_in_memory().unwrap(), &direct),
+        expected
+    );
+    assert_eq!(database.run(query).unwrap(), expected);
+    check(
+        &database,
+        "Product | limit 2 | aggregate { rows: count() }",
+        vec![json!({"rows":2})],
+        &format!("SELECT count(*) AS rows FROM (SELECT * FROM {source} LIMIT 2)"),
+    );
+}
+
+#[test]
+fn named_relation_collects_whole_rows_and_unnests_back_into_a_bag() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    let query = "Product [p] | aggregate { products: collect(p, p.stock) } as Packed Packed | unnest products as product { ...product }";
+    let direct = format!(
+        "SELECT unnest(item) FROM (SELECT unnest(list(p ORDER BY p.stock)) AS item FROM {source} p)"
+    );
+    let expected = sql_rows(
+        &Connection::open_in_memory().unwrap(),
+        &format!("SELECT * FROM {source}"),
+    );
+    check(&database, query, expected, &direct);
+}
+
+#[test]
+fn cli_exposes_rows_plan_and_duckdb_sql() {
+    use std::process::Command;
+    let binary = env!("CARGO_BIN_EXE_santaql");
+    let query = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/order.santaql");
+    let cli = |mode: Option<&str>| {
+        let output = Command::new(binary)
+            .arg("--data")
+            .arg(examples())
+            .args(mode)
+            .arg(&query)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let rows: Vec<Value> = serde_json::from_str(&cli(None)).unwrap();
+    let expected = serde_json::from_str(include_str!("fixtures/order-result.json")).unwrap();
+    assert_eq!(bag(rows), bag(expected));
+    assert!(cli(Some("--plan")).contains("Project %0 -> Bag"));
+    let sql = cli(Some("--sql"));
+    assert!(sql.contains("AS MATERIALIZED") && sql.contains("list_transform"));
+    Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&sql)
+        .unwrap();
+}
+
+#[test]
+fn filter_braces_projection_scope_and_nullable_spread_match_direct_sql() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Scope.json");
+    fs::write(
+        &path,
+        r#"[
+      {"id":"A","price":30,"cost":12,"vendor":{"active":true,"name":"Acme"}},
+      {"id":"B","price":30,"cost":8,"vendor":{"active":true}},
+      {"id":"C","price":30,"cost":12,"vendor":null},
+      {"id":"D","price":30,"cost":12,"vendor":{"active":false}}
+    ]"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_json_auto({})", quote(&path));
+    let query = "Scope | filter (vendor { active }).active { id, price: cost, cost: price } as Swapped Swapped | filter price > 10 { id, price, cost }";
+    check(
+        &database,
+        query,
+        vec![json!({"id":"A","price":12,"cost":30})],
+        &format!(
+            "SELECT * FROM (SELECT id, cost AS price, price AS cost FROM {source} WHERE vendor.active) AS swapped WHERE price > 10"
+        ),
+    );
+    check(
+        &database,
+        "Scope | filter vendor is null { id, ...vendor }",
+        vec![json!({"id":"C","active":null,"name":null})],
+        &format!(
+            "SELECT id, vendor.active AS active, vendor.name AS name FROM {source} WHERE vendor IS NULL"
+        ),
+    );
+}
+
+#[test]
+fn decimal_csv_and_json_widening_preserve_exact_values() {
+    let temp = TempDir::new();
+    let csv = temp.0.join("Prices.csv");
+    let json = temp.0.join("PricesJson.json");
+    fs::write(&csv, "id,price\nA,1234567890123456.123456789\nB,0.125\n").unwrap();
+    fs::write(
+        &json,
+        r#"[{"id":"A","price":9223372036854775807},{"id":"B","price":0.125}]"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let expected = serde_json::from_str(
+        r#"[{"id":"A","price":1234567890123456.123456789},{"id":"B","price":0.125000000}]"#,
+    )
+    .unwrap();
+    check(
+        &database,
+        "Prices { id, price }",
+        expected,
+        &format!(
+            "SELECT * FROM read_csv({}, header = true, types = {{price: 'DECIMAL(38,9)'}})",
+            quote(&csv)
+        ),
+    );
+    let expected = serde_json::from_str(
+        r#"[{"id":"A","price":9223372036854775807.000000000},{"id":"B","price":0.125000000}]"#,
+    )
+    .unwrap();
+    check(
+        &database,
+        "PricesJson { id, price }",
+        expected,
+        &format!(
+            "SELECT * FROM read_json({}, columns = {{id:'VARCHAR',price:'DECIMAL(38,9)'}})",
+            quote(&json)
+        ),
+    );
+}
+
+#[test]
+fn list_and_object_literals_and_length_match_direct_sql() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    check(
+        &database,
+        "Product | filter stock == 10 { sizes: [stock, 2, null], count: length([stock, 2, null]), info: { chars: length(sku + '-item'), enabled: not (stock < 2) } }",
+        vec![json!({"sizes":[10,2,null],"count":3,"info":{"chars":6,"enabled":true}})],
+        &format!(
+            "SELECT [stock, 2, NULL] AS sizes, len([stock, 2, NULL]) AS count, struct_pack(chars := len(sku || '-item'), enabled := NOT (stock < 2)) AS info FROM {source} WHERE stock = 10"
+        ),
+    );
+}

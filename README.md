@@ -15,6 +15,12 @@ brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
 brew install pinkfloyda/santaql/santaql
 ```
 
+With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
+
+```sh
+cargo install santaql --version 0.0.1 --locked
+```
+
 Build from a checkout with a Rust toolchain and a C++ compiler.
 
 ```sh

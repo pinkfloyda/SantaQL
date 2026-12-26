@@ -26,7 +26,7 @@ pub(crate) enum Stage {
         alias: String,
         on: Value,
     },
-    Unnest {
+    Expand {
         list: Value,
         name: String,
     },
@@ -60,6 +60,8 @@ pub(crate) enum Value {
     Literal(Literal),
     Name(String),
     Dot(Box<Value>, String),
+    Index(Box<Value>, u64),
+    Collect(Box<Query>),
     Unary(Unary, Box<Value>),
     Binary(Binary, Box<Value>, Box<Value>),
     Project(Box<Value>, Option<Alias>, Vec<Field>),
@@ -255,6 +257,9 @@ impl Parser {
     }
 
     fn row_alias(&mut self) -> Result<Option<String>> {
+        if self.symbol(0, "[") && matches!(self.token(1), Token::Number(..)) {
+            return self.fail("cannot index a Bag. Use collect(query) before indexing");
+        }
         if self.keyword(0, "as") && self.symbol(1, "[") {
             self.position += 1;
         }
@@ -320,25 +325,38 @@ impl Parser {
         if self.eat_keyword("limit") {
             return Ok(Stage::Limit(self.limit()?));
         }
-        if self.eat_keyword("unnest") {
+        if self.keyword(0, "unnest") {
+            return self.fail("the unnest stage was renamed to expand. Use | expand items as item");
+        }
+        if self.eat_keyword("expand") {
             let list = self.value(0, false)?;
             self.expect_keyword("as")?;
-            return Ok(Stage::Unnest {
+            return Ok(Stage::Expand {
                 list,
                 name: self.name()?,
             });
         }
         if self.eat_keyword("group") {
+            let keys = if self.symbol(0, "{") {
+                // Keep the original two-block prototype syntax readable.
+                self.fields()?
+            } else {
+                self.expect_keyword("by")?;
+                self.group_keys()?
+            };
             return Ok(Stage::Aggregate {
-                keys: self.fields()?,
-                values: self.fields()?,
+                keys,
+                values: self.field_block(true)?,
             });
         }
-        if self.eat_keyword("aggregate") {
+        if self.eat_keyword("stats") {
             return Ok(Stage::Aggregate {
                 keys: Vec::new(),
-                values: self.fields()?,
+                values: self.field_block(true)?,
             });
+        }
+        if self.keyword(0, "aggregate") {
+            return self.fail("the aggregate stage was renamed to stats. Use | stats { ... }");
         }
         let kind = if self.eat_keyword("left") {
             self.expect_keyword("join")?;
@@ -346,7 +364,7 @@ impl Parser {
         } else if self.eat_keyword("join") {
             JoinKind::Inner
         } else {
-            return self.fail("expected filter, join, left join, group, aggregate, unnest, distinct, order, or limit");
+            return self.fail("expected filter, join, left join, group by, stats, expand, distinct, order, or limit");
         };
         let source = self.name()?;
         let alias = self
@@ -361,6 +379,26 @@ impl Parser {
         })
     }
 
+    fn group_keys(&mut self) -> Result<Vec<Field>> {
+        let mut keys = Vec::new();
+        loop {
+            // A top-level brace starts the aggregates, even after a bare alias.
+            let value = self.value(0, false)?;
+            let name = if self.eat_keyword("as") || matches!(self.token(0), Token::Name(..)) {
+                self.name()?
+            } else {
+                match &value {
+                    Value::Name(name) | Value::Dot(_, name) => name.clone(),
+                    _ => return self.fail("a computed grouping key requires an alias"),
+                }
+            };
+            keys.push(Field::Named(name, value));
+            if !self.eat(",") {
+                return Ok(keys);
+            }
+        }
+    }
+
     fn limit(&mut self) -> Result<u64> {
         let Token::Number(raw, false) = self.token(0) else {
             return self.fail("limit requires a nonnegative integer");
@@ -373,6 +411,10 @@ impl Parser {
     }
 
     fn fields(&mut self) -> Result<Vec<Field>> {
+        self.field_block(false)
+    }
+
+    fn field_block(&mut self, aggregates: bool) -> Result<Vec<Field>> {
         self.expect("{")?;
         let mut fields = Vec::new();
         loop {
@@ -381,7 +423,24 @@ impl Parser {
             } else if matches!(self.token(0), Token::Name(..)) && self.symbol(1, ":") {
                 let name = self.name()?;
                 self.expect(":")?;
-                Field::Named(name, self.value(0, true)?)
+                let value = if aggregates {
+                    self.aggregate_value()?
+                } else {
+                    self.value(0, true)?
+                };
+                Field::Named(name, value)
+            } else if matches!(self.token(0), Token::Name(..))
+                && self.symbol(1, "[")
+                && matches!(self.token(2), Token::Number(..))
+            {
+                // items[0] { sku } abbreviates items: items[0] { sku }.
+                let name = self.name()?;
+                let mut input = Value::Name(name.clone());
+                while self.symbol(0, "[") && matches!(self.token(1), Token::Number(..)) {
+                    input = self.index(input)?;
+                }
+                let alias = self.value_alias()?;
+                Field::Named(name, Value::Project(Box::new(input), alias, self.fields()?))
             } else {
                 let name = self.name()?;
                 let projection = if self.projection_at() {
@@ -403,7 +462,26 @@ impl Parser {
         }
     }
 
+    // The outer call in stats/group collects a value per input row, even
+    // inside grouping parentheses. Its arguments are ordinary expressions.
+    fn aggregate_value(&mut self) -> Result<Value> {
+        if self.eat("(") {
+            let value = self.aggregate_value()?;
+            self.expect(")")?;
+            Ok(value)
+        } else if self.keyword(0, "collect") && self.symbol(1, "(") {
+            self.position += 2;
+            Ok(Value::Call("collect".into(), self.arguments(")")?))
+        } else {
+            self.value(0, true)
+        }
+    }
+
     fn projection_at(&self) -> bool {
+        // Explicit "as [" always starts a binding, including malformed aliases.
+        if self.keyword(0, "as") && self.symbol(1, "[") {
+            return true;
+        }
         let offset = usize::from(self.keyword(0, "as"));
         self.symbol(0, "{")
             || (matches!(self.token(offset), Token::Name(..)) && self.symbol(offset + 1, "{"))
@@ -485,6 +563,11 @@ impl Parser {
                     (false, "true") => Ok(Value::Literal(Literal::Boolean(true))),
                     (false, "false") => Ok(Value::Literal(Literal::Boolean(false))),
                     (false, "null") => Ok(Value::Literal(Literal::Null)),
+                    (false, "collect") if self.eat("(") => {
+                        let query = self.query()?;
+                        self.expect(")")?;
+                        Ok(Value::Collect(Box::new(query)))
+                    }
                     _ if self.eat("(") => Ok(Value::Call(name, self.arguments(")")?)),
                     _ => Ok(Value::Name(name)),
                 }
@@ -530,14 +613,31 @@ impl Parser {
         })
     }
 
+    fn index(&mut self, input: Value) -> Result<Value> {
+        self.expect("[")?;
+        let Token::Number(raw, false) = self.token(0) else {
+            return self.fail("List index must be a nonnegative integer literal");
+        };
+        let index = raw
+            .parse::<i64>()
+            .map_err(|_| Error("List index exceeds the signed 64-bit range".into()))?;
+        self.position += 1;
+        self.expect("]")?;
+        Ok(Value::Index(Box::new(input), index as u64))
+    }
+
     fn value(&mut self, minimum: u8, allow_projection: bool) -> Result<Value> {
         let mut left = self.atom(allow_projection)?;
-        while self.symbol(0, ".") || (allow_projection && self.projection_at()) {
+        loop {
             left = if self.eat(".") {
                 Value::Dot(Box::new(left), self.name()?)
-            } else {
+            } else if allow_projection && self.projection_at() {
                 let alias = self.value_alias()?;
                 Value::Project(Box::new(left), alias, self.fields()?)
+            } else if self.symbol(0, "[") {
+                self.index(left)?
+            } else {
+                break;
             };
         }
         let mut compared = false;

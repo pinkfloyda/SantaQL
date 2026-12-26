@@ -1,0 +1,16 @@
+[
+  {
+    "id": 1,
+    "active": true,
+    "owner": {"name": "Ada"},
+    "items": [
+      {"code": "B", "qty": 2},
+      {"code": "A", "qty": 1},
+      {"code": "A", "qty": 1},
+      null
+    ]
+  },
+  {"id": 2, "active": true, "owner": null, "items": []},
+  {"id": 3, "active": false, "owner": {"name": "Bo"}, "items": null},
+  {"id": 4, "active": null, "owner": null, "items": [null]}
+]

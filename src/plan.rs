@@ -1,6 +1,6 @@
 //! Engine-independent data types, resolved expressions, and relation operators.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::Arc};
 
 pub type Schema = Vec<Field>;
 pub type Catalog = BTreeMap<String, Schema>;
@@ -74,6 +74,25 @@ fn comma<T>(
     Ok(())
 }
 
+pub fn display_name(name: &str) -> Cow<'_, str> {
+    let mut chars = name.chars();
+    if chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+        && !matches!(name, "null" | "true" | "false" | "not")
+    {
+        Cow::Borrowed(name)
+    } else if name.chars().any(char::is_control) {
+        Cow::Owned(format!("{name:?}"))
+    } else {
+        Cow::Owned(format!(
+            "`{}`",
+            name.replace('\\', "\\\\").replace('`', "\\`")
+        ))
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
@@ -85,13 +104,18 @@ impl fmt::Display for Type {
             Kind::Object(fields) => {
                 write!(f, "{{")?;
                 comma(f, fields, |f, field| {
-                    write!(f, "{}: {}", field.name, field.ty)
+                    if f.alternate() {
+                        write!(f, "{}: {:#}", display_name(&field.name), field.ty)
+                    } else {
+                        write!(f, "{}: {}", field.name, field.ty)
+                    }
                 })?;
                 write!(f, "}}")?;
             }
+            Kind::List(element) if f.alternate() => write!(f, "List<{element:#}>")?,
             Kind::List(element) => write!(f, "List<{element}>")?,
         }
-        if self.nullable {
+        if self.nullable && !f.alternate() {
             write!(f, "?")?;
         }
         Ok(())
@@ -166,6 +190,8 @@ pub enum Expression {
     Literal(Literal),
     Ref(Binding),
     Field(Box<Expr>, String),
+    Index(Box<Expr>, u64),
+    Collect(Box<Plan>),
     Unary(Unary, Box<Expr>),
     Binary(Binary, Box<Expr>, Box<Expr>),
     Object(Vec<NamedExpr>),
@@ -297,7 +323,7 @@ pub enum Relation {
         kind: JoinKind,
         on: Expr,
     },
-    Unnest {
+    Expand {
         input: Box<Plan>,
         row: Binding,
         list: Expr,
@@ -340,7 +366,6 @@ pub struct NamedAggregate {
     pub ty: Type,
     pub function: Aggregate,
     pub argument: Option<Expr>,
-    pub order_by: Vec<Expr>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,45 +409,143 @@ impl Plan {
     }
 }
 
-fn print_field(f: &mut fmt::Formatter<'_>, field: &NamedExpr) -> fmt::Result {
-    write!(f, "{} = {}", field.name, field.expr)
+fn print_field(f: &mut fmt::Formatter<'_>, field: &NamedExpr, depth: usize) -> fmt::Result {
+    if f.alternate() {
+        write!(f, "{} = ", display_name(&field.name))?;
+    } else {
+        write!(f, "{} = ", field.name)?;
+    }
+    field.expr.explain(f, depth)
 }
 
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.explain(f, 0)
+    }
+}
+
+impl Expr {
+    fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        let concise = f.alternate();
         match &self.node {
+            Expression::Literal(value) if concise => match value {
+                Literal::Null => write!(f, "null")?,
+                Literal::Boolean(value) => write!(f, "{value}")?,
+                Literal::Integer(value) => write!(f, "{value}")?,
+                Literal::Decimal(value) => write!(f, "{value}")?,
+                Literal::String(value) => write!(f, "{value:?}")?,
+            },
             Expression::Literal(value) => write!(f, "{value:?}")?,
             Expression::Ref(binding) => write!(f, "{binding}")?,
-            Expression::Field(input, name) => write!(f, "field({input}, {name:?})")?,
+            Expression::Field(input, name) => {
+                if concise {
+                    input.explain(f, depth)?;
+                    write!(f, ".{}", display_name(name))?;
+                } else {
+                    write!(f, "field({input}, {name:?})")?;
+                }
+            }
+            Expression::Index(input, index) => {
+                if concise {
+                    input.explain(f, depth)?;
+                    write!(f, "[{index}]")?;
+                } else {
+                    write!(f, "index({input}, {index})")?;
+                }
+            }
+            Expression::Collect(plan) => {
+                writeln!(f, "collect(")?;
+                plan.explain(f, if concise { depth + 1 } else { 2 })?;
+                if concise {
+                    write!(f, "{:width$}", "", width = depth * 2)?;
+                }
+                write!(f, ")")?;
+            }
+            Expression::Unary(operator, input) if concise => {
+                let (prefix, suffix) = match operator {
+                    Unary::Plus => ("+", ""),
+                    Unary::Minus => ("-", ""),
+                    Unary::Not => ("not ", ""),
+                    Unary::IsNull => ("", " is null"),
+                    Unary::IsNotNull => ("", " is not null"),
+                };
+                write!(f, "({prefix}")?;
+                input.explain(f, depth)?;
+                write!(f, "{suffix})")?;
+            }
             Expression::Unary(operator, input) => write!(f, "{operator:?}({input})")?,
+            Expression::Binary(operator, left, right) if concise => {
+                let symbol = match operator {
+                    Binary::Add => "+",
+                    Binary::Sub => "-",
+                    Binary::Mul => "*",
+                    Binary::Div => "/",
+                    Binary::Quotient => "//",
+                    Binary::Remainder => "%",
+                    Binary::Eq => "==",
+                    Binary::Ne => "!=",
+                    Binary::Lt => "<",
+                    Binary::Le => "<=",
+                    Binary::Gt => ">",
+                    Binary::Ge => ">=",
+                    Binary::And => "and",
+                    Binary::Or => "or",
+                };
+                write!(f, "(")?;
+                left.explain(f, depth)?;
+                write!(f, " {symbol} ")?;
+                right.explain(f, depth)?;
+                write!(f, ")")?;
+            }
             Expression::Binary(operator, left, right) => {
                 write!(f, "{operator:?}({left}, {right})")?
             }
             Expression::Object(fields) => {
                 write!(f, "{{")?;
-                comma(f, fields, print_field)?;
+                comma(f, fields, |f, field| print_field(f, field, depth))?;
                 write!(f, "}}")?;
             }
             Expression::List(items) => {
                 write!(f, "[")?;
-                comma(f, items, |f, item| write!(f, "{item}"))?;
+                comma(f, items, |f, item| item.explain(f, depth))?;
                 write!(f, "]")?;
             }
-            Expression::Map { input, item, body } => write!(f, "map({input}, {item} => {body})")?,
-            Expression::Construct { input, item, body } => {
-                write!(f, "construct({input}, {item} => {body})")?
+            Expression::Map { input, item, body } | Expression::Construct { input, item, body } => {
+                let operation = if matches!(self.node, Expression::Map { .. }) {
+                    "map"
+                } else {
+                    "construct"
+                };
+                write!(f, "{operation}(")?;
+                input.explain(f, depth)?;
+                write!(f, ", {item} => ")?;
+                body.explain(f, depth)?;
+                write!(f, ")")?;
             }
-            Expression::Flatten(input) => write!(f, "flatten({input})")?,
-            Expression::Length(input) => write!(f, "length({input})")?,
+            Expression::Flatten(input) | Expression::Length(input) => {
+                let function = if matches!(self.node, Expression::Flatten(_)) {
+                    "flatten"
+                } else {
+                    "length"
+                };
+                write!(f, "{function}(")?;
+                input.explain(f, depth)?;
+                write!(f, ")")?;
+            }
         }
-        write!(f, ": {}", self.ty)
+        if !concise {
+            write!(f, ": {}", self.ty)?;
+        }
+        Ok(())
     }
 }
 
 impl Plan {
     fn explain(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        let concise = f.alternate();
         write!(f, "{:width$}", "", width = depth * 2)?;
         match &self.node {
+            Relation::Scan(name) if concise => writeln!(f, "Scan {name:?}"),
             Relation::Scan(name) => writeln!(
                 f,
                 "Scan {name:?} -> Bag<{}>",
@@ -437,24 +560,25 @@ impl Plan {
                 row,
                 predicate,
             } => {
-                writeln!(f, "Filter {row} where {predicate}")?;
+                write!(f, "Filter {row} where ")?;
+                predicate.explain(f, depth)?;
+                writeln!(f)?;
                 input.explain(f, depth + 1)
             }
             Relation::Project { input, row, fields } => {
-                writeln!(
-                    f,
-                    "Project {row} -> Bag<{}>",
-                    Type::object(self.schema.clone(), false)
-                )?;
-                for field in fields {
+                if concise {
+                    writeln!(f, "Project {row}")?;
+                } else {
                     writeln!(
                         f,
-                        "{:width$}{} = {}",
-                        "",
-                        field.name,
-                        field.expr,
-                        width = depth * 2 + 2
+                        "Project {row} -> Bag<{}>",
+                        Type::object(self.schema.clone(), false)
                     )?;
+                }
+                for field in fields {
+                    write!(f, "{:width$}", "", width = depth * 2 + 2)?;
+                    print_field(f, field, depth + 1)?;
+                    writeln!(f)?;
                 }
                 input.explain(f, depth + 1)
             }
@@ -467,20 +591,31 @@ impl Plan {
                 kind,
                 on,
             } => {
-                writeln!(
-                    f,
-                    "{kind:?} join {left_row}, {right_row} as {right_name} on {on}"
-                )?;
+                write!(f, "{kind:?} join {left_row}, {right_row} as ")?;
+                if concise {
+                    write!(f, "{}", display_name(right_name))?;
+                } else {
+                    write!(f, "{right_name}")?;
+                }
+                write!(f, " on ")?;
+                on.explain(f, depth)?;
+                writeln!(f)?;
                 left.explain(f, depth + 1)?;
                 right.explain(f, depth + 1)
             }
-            Relation::Unnest {
+            Relation::Expand {
                 input,
                 row,
                 list,
                 name,
             } => {
-                writeln!(f, "Unnest {row} {list} as {name}")?;
+                write!(f, "Expand {row} ")?;
+                list.explain(f, depth)?;
+                if concise {
+                    writeln!(f, " as {}", display_name(name))?;
+                } else {
+                    writeln!(f, " as {name}")?;
+                }
                 input.explain(f, depth + 1)
             }
             Relation::Aggregate {
@@ -489,26 +624,40 @@ impl Plan {
                 keys,
                 aggregates,
             } => {
-                write!(f, "Aggregate {row} keys [")?;
-                comma(f, keys, print_field)?;
-                writeln!(f, "]")?;
+                if keys.is_empty() {
+                    writeln!(f, "Stats {row}")?;
+                } else if concise {
+                    write!(f, "Group {row} by ")?;
+                    comma(f, keys, |f, key| print_field(f, key, depth))?;
+                    writeln!(f)?;
+                } else {
+                    write!(f, "Aggregate {row} keys [")?;
+                    comma(f, keys, |f, key| print_field(f, key, depth))?;
+                    writeln!(f, "]")?;
+                }
                 for aggregate in aggregates {
-                    write!(
-                        f,
-                        "{:width$}{} = {:?}(",
-                        "",
-                        aggregate.name,
-                        aggregate.function,
-                        width = depth * 2 + 2
-                    )?;
+                    write!(f, "{:width$}", "", width = depth * 2 + 2)?;
+                    if concise {
+                        let function = match aggregate.function {
+                            Aggregate::Count => "count",
+                            Aggregate::Sum => "sum",
+                            Aggregate::Avg => "avg",
+                            Aggregate::Min => "min",
+                            Aggregate::Max => "max",
+                            Aggregate::Collect => "collect",
+                        };
+                        write!(f, "{} = {function}(", display_name(&aggregate.name))?;
+                    } else {
+                        write!(f, "{} = {:?}(", aggregate.name, aggregate.function)?;
+                    }
                     if let Some(argument) = &aggregate.argument {
-                        write!(f, "{argument}")?;
+                        argument.explain(f, depth + 1)?;
                     }
-                    if !aggregate.order_by.is_empty() {
-                        write!(f, " order by ")?;
-                        comma(f, &aggregate.order_by, |f, key| write!(f, "{key}"))?;
+                    if concise {
+                        writeln!(f, ")")?;
+                    } else {
+                        writeln!(f, "): {}", aggregate.ty)?;
                     }
-                    writeln!(f, "): {}", aggregate.ty)?;
                 }
                 input.explain(f, depth + 1)
             }
@@ -525,7 +674,8 @@ impl Plan {
                 write!(f, "Order {row} by ")?;
                 comma(f, keys, |f, key| {
                     let direction = if key.descending { "desc" } else { "asc" };
-                    write!(f, "{} {direction}", key.expr)
+                    key.expr.explain(f, depth)?;
+                    write!(f, " {direction}")
                 })?;
                 if let Some(count) = limit {
                     write!(f, " limit {count}")?;
@@ -543,6 +693,14 @@ impl Plan {
 
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.explain(f, 0)
+        self.explain(f, 0)?;
+        if f.alternate() {
+            writeln!(
+                f,
+                "Result: Bag<{:#}>",
+                Type::object(self.schema.clone(), false)
+            )?;
+        }
+        Ok(())
     }
 }

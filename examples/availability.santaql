@@ -1,0 +1,15 @@
+Product
+| filter active
+| group by sku { units: sum(stock) } as Stock
+
+Order
+| expand lineItems as i
+| left join Stock [s] on i.sku == s.sku
+{
+    id,
+    sku: i.sku,
+    ordered: i.qty,
+    available: s.units,
+    value: i.price * i.qty,
+}
+| order by id, sku

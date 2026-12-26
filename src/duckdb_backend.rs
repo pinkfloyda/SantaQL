@@ -296,7 +296,7 @@ fn validate_plan<'a>(plan: &'a Plan, named: &mut BTreeSet<&'a str>) -> Result<()
         Named { .. } => Ok(()),
         Filter { input, .. }
         | Project { input, .. }
-        | Unnest { input, .. }
+        | Expand { input, .. }
         | Aggregate { input, .. }
         | Distinct(input)
         | Order { input, .. }

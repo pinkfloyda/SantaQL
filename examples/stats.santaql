@@ -1,0 +1,10 @@
+Product
+| filter active
+| stats {
+    products: count(),
+    units: sum(stock),
+    meanStock: avg(stock),
+    leastStock: min(stock),
+    mostStock: max(stock),
+    skus: collect(sku),
+}

@@ -45,11 +45,62 @@ pub(super) fn row_struct(alias: &str, fields: &[Field]) -> String {
 
 #[derive(Clone)]
 enum Reference<'a> {
-    Row(&'static str, &'a [Field]),
+    Row(String, &'a [Field]),
     Value(String),
 }
 
-type Scope<'a> = BTreeMap<Binding, Reference<'a>>;
+#[derive(Clone, Default)]
+struct Scope<'a> {
+    refs: BTreeMap<Binding, Reference<'a>>,
+    nested: bool,
+    guards: Vec<String>,
+}
+
+impl Scope<'_> {
+    // A scalar subquery may execute before its enclosing CASE. Restrict its
+    // input to active branches so skipped rows cannot trigger errors.
+    fn guarded_source(&self, source: String) -> String {
+        if self.guards.is_empty() {
+            source
+        } else {
+            format!(
+                "(SELECT * FROM {source} WHERE {})",
+                self.guards.join(" AND ")
+            )
+        }
+    }
+}
+
+// DuckDB lambdas cannot contain subqueries or capture columns across query
+// levels. In these cases bind values in a SQL subquery instead.
+fn needs_subquery(expr: &Expr, scope: &Scope<'_>) -> bool {
+    fn contains_collect(expr: &Expr) -> bool {
+        use Expression::*;
+        match &expr.node {
+            Collect(_) => true,
+            Ref(_) | Literal(_) => false,
+            Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) => contains_collect(e),
+            Binary(_, l, r) => contains_collect(l) || contains_collect(r),
+            Object(fields) => fields.iter().any(|f| contains_collect(&f.expr)),
+            List(items) => items.iter().any(contains_collect),
+            Map { input, body, .. } | Construct { input, body, .. } => {
+                contains_collect(input) || contains_collect(body)
+            }
+        }
+    }
+    scope.nested || contains_collect(expr)
+}
+
+// Binding IDs are unique across the document, including correlated subqueries.
+fn row_scope<'a>(outer: &Scope<'a>, row: Binding, fields: &'a [Field]) -> (String, Scope<'a>) {
+    let alias = format!("santa_row_{}", row.0);
+    let mut scope = outer.clone();
+    scope.nested = !outer.refs.is_empty();
+    scope
+        .refs
+        .insert(row, Reference::Row(alias.clone(), fields));
+    (alias, scope)
+}
 
 pub(super) fn lower(plan: &Plan, sources: &BTreeMap<String, String>) -> Result<String> {
     let mut translator = Translator {
@@ -64,8 +115,11 @@ pub(super) fn lower(plan: &Plan, sources: &BTreeMap<String, String>) -> Result<S
             row,
             keys,
             limit,
-        } => translator.order(input, *row, keys, *limit)?,
-        _ => format!("SELECT * FROM {}", translator.relation(plan)?),
+        } => translator.order(input, *row, keys, *limit, &Scope::default())?,
+        _ => format!(
+            "SELECT * FROM {}",
+            translator.relation(plan, &Scope::default())?
+        ),
     };
     Ok(format!("WITH\n{}\n{result}", translator.stages.join(",\n")))
 }
@@ -91,7 +145,7 @@ impl Translator<'_> {
         relation
     }
 
-    fn relation(&mut self, plan: &Plan) -> Result<String> {
+    fn relation(&mut self, plan: &Plan, outer: &Scope<'_>) -> Result<String> {
         let select = match &plan.node {
             Relation::Scan(name) => {
                 let source = self
@@ -111,29 +165,29 @@ impl Translator<'_> {
             }
             Relation::Named { name, input } => {
                 if let Some(stage) = self.named.get(name) {
-                    return Ok(stage.clone());
+                    return Ok(outer.guarded_source(stage.clone()));
                 }
-                let stage = self.relation(input)?;
+                let stage = self.relation(input, &Scope::default())?;
                 self.named.insert(name.clone(), stage.clone());
-                return Ok(stage);
+                return Ok(outer.guarded_source(stage));
             }
             Relation::Filter {
                 input,
                 row,
                 predicate,
             } => {
-                let relation = self.relation(input)?;
-                let scope = Scope::from([(*row, Reference::Row("q", &input.schema))]);
+                let relation = self.relation(input, outer)?;
+                let (q, scope) = row_scope(outer, *row, &input.schema);
                 let predicate = self.expr(predicate, &scope)?;
                 format!(
-                    "SELECT q.* FROM {relation} AS q WHERE CAST(({predicate}) AS BOOLEAN) IS TRUE"
+                    "SELECT {q}.* FROM {relation} AS {q} WHERE CAST(({predicate}) AS BOOLEAN) IS TRUE"
                 )
             }
             Relation::Project { input, row, fields } => {
-                let relation = self.relation(input)?;
-                let scope = Scope::from([(*row, Reference::Row("q", &input.schema))]);
+                let relation = self.relation(input, outer)?;
+                let (q, scope) = row_scope(outer, *row, &input.schema);
                 let fields = self.fields(fields, &scope, " AS ")?;
-                format!("SELECT {fields} FROM {relation} AS q")
+                format!("SELECT {fields} FROM {relation} AS {q}")
             }
             Relation::Join {
                 left,
@@ -144,13 +198,14 @@ impl Translator<'_> {
                 kind,
                 on,
             } => {
-                let left_relation = self.relation(left)?;
-                let right_relation = self.relation(right)?;
+                let left_relation = self.relation(left, outer)?;
+                let right_relation = self.relation(right, outer)?;
                 let right_record = row_struct("source_row", &right.schema);
-                let scope = Scope::from([
-                    (*left_row, Reference::Row("q", &left.schema)),
-                    (*right_row, Reference::Value("r.santa_row".into())),
-                ]);
+                let (q, mut scope) = row_scope(outer, *left_row, &left.schema);
+                let r = format!("santa_row_{}", right_row.0);
+                scope
+                    .refs
+                    .insert(*right_row, Reference::Value(format!("{r}.santa_row")));
                 let on = self.expr(on, &scope)?;
                 let join = if *kind == JoinKind::Left {
                     "LEFT JOIN"
@@ -158,23 +213,23 @@ impl Translator<'_> {
                     "JOIN"
                 };
                 format!(
-                    "SELECT q.*, r.santa_row AS {} FROM {left_relation} AS q \
-                     {join} (SELECT {right_record} AS santa_row FROM {right_relation} AS source_row) AS r \
+                    "SELECT {q}.*, {r}.santa_row AS {} FROM {left_relation} AS {q} \
+                     {join} (SELECT {right_record} AS santa_row FROM {right_relation} AS source_row) AS {r} \
                      ON CAST(({on}) AS BOOLEAN) IS TRUE",
                     ident(right_name),
                 )
             }
-            Relation::Unnest {
+            Relation::Expand {
                 input,
                 row,
                 list,
                 name,
             } => {
-                let relation = self.relation(input)?;
-                let scope = Scope::from([(*row, Reference::Row("q", &input.schema))]);
+                let relation = self.relation(input, outer)?;
+                let (q, scope) = row_scope(outer, *row, &input.schema);
                 let list = self.expr(list, &scope)?;
                 format!(
-                    "SELECT q.*, e.item AS {} FROM {relation} AS q CROSS JOIN LATERAL unnest({list}) AS e(item)",
+                    "SELECT {q}.*, e.item AS {} FROM {relation} AS {q} CROSS JOIN LATERAL unnest({list}) AS e(item)",
                     ident(name)
                 )
             }
@@ -184,26 +239,26 @@ impl Translator<'_> {
                 keys,
                 aggregates,
             } => {
-                let relation = self.relation(input)?;
-                let scope = Scope::from([(*row, Reference::Row("q", &input.schema))]);
+                let relation = self.relation(input, outer)?;
+                let (q, scope) = row_scope(outer, *row, &input.schema);
                 let aggregates = aggregates
                     .iter()
                     .map(|aggregate| self.aggregate(aggregate, &scope))
                     .collect::<Result<Vec<_>>>()?
                     .join(", ");
                 if keys.is_empty() {
-                    format!("SELECT {aggregates} FROM {relation} AS q")
+                    format!("SELECT {aggregates} FROM {relation} AS {q}")
                 } else {
                     let group = (1..=keys.len())
                         .map(|item| item.to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
                     let keys = self.fields(keys, &scope, " AS ")?;
-                    format!("SELECT {keys}, {aggregates} FROM {relation} AS q GROUP BY {group}")
+                    format!("SELECT {keys}, {aggregates} FROM {relation} AS {q} GROUP BY {group}")
                 }
             }
             Relation::Distinct(input) => {
-                let relation = self.relation(input)?;
+                let relation = self.relation(input, outer)?;
                 format!("SELECT DISTINCT * FROM {relation}")
             }
             Relation::Order {
@@ -211,13 +266,19 @@ impl Translator<'_> {
                 row,
                 keys,
                 limit,
-            } => self.order(input, *row, keys, *limit)?,
+            } => self.order(input, *row, keys, *limit, outer)?,
             Relation::Limit { input, count } => {
-                let relation = self.relation(input)?;
+                let relation = self.relation(input, outer)?;
                 format!("SELECT * FROM {relation} LIMIT {count}")
             }
         };
-        Ok(self.materialize(select))
+        // Correlated stages must stay inside their parent's SQL scope. Only
+        // scans and document bindings are independent of the enclosing row.
+        if outer.refs.is_empty() || matches!(plan.node, Relation::Scan(_)) {
+            Ok(outer.guarded_source(self.materialize(select)))
+        } else {
+            Ok(format!("({select})"))
+        }
     }
 
     fn order(
@@ -226,9 +287,10 @@ impl Translator<'_> {
         row: Binding,
         keys: &[OrderKey],
         limit: Option<u64>,
+        outer: &Scope<'_>,
     ) -> Result<String> {
-        let relation = self.relation(input)?;
-        let scope = Scope::from([(row, Reference::Row("q", &input.schema))]);
+        let relation = self.relation(input, outer)?;
+        let (q, scope) = row_scope(outer, row, &input.schema);
         let mut ordering = Vec::new();
         for key in keys {
             let direction = if key.descending { "DESC" } else { "ASC" };
@@ -241,11 +303,11 @@ impl Translator<'_> {
             input
                 .schema
                 .iter()
-                .map(|field| format!("q.{} ASC NULLS LAST", ident(&field.name))),
+                .map(|field| format!("{q}.{} ASC NULLS LAST", ident(&field.name))),
         );
         let limit = limit.map_or_else(String::new, |count| format!(" LIMIT {count}"));
         Ok(format!(
-            "SELECT q.* FROM {relation} AS q ORDER BY {}{limit}",
+            "SELECT {q}.* FROM {relation} AS {q} ORDER BY {}{limit}",
             ordering.join(", ")
         ))
     }
@@ -284,17 +346,8 @@ impl Translator<'_> {
             Aggregate::Min => format!("min({argument})"),
             Aggregate::Max => format!("max({argument})"),
             Aggregate::Collect => {
-                let mut order = aggregate
-                    .order_by
-                    .iter()
-                    .map(|value| Ok(format!("{} ASC NULLS LAST", self.expr(value, scope)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                order.push(format!("{argument} ASC NULLS LAST"));
                 let empty = cast("[]", &aggregate.ty);
-                format!(
-                    "coalesce(list({argument} ORDER BY {}), {empty})",
-                    order.join(", ")
-                )
+                format!("coalesce(list({argument}), {empty})")
             }
         };
         Ok(format!(
@@ -313,19 +366,33 @@ impl Translator<'_> {
                 Literal::Decimal(value) => cast(&string(value), &expr.ty),
                 Literal::String(value) => string(value),
             },
-            Expression::Ref(binding) => match scope.get(binding) {
+            Expression::Ref(binding) => match scope.refs.get(binding) {
                 Some(Reference::Row(alias, fields)) => row_struct(alias, fields),
                 Some(Reference::Value(value)) => value.clone(),
                 None => return Err(Error(format!("unresolved plan binding {binding}"))),
             },
             Expression::Field(receiver, name) => {
                 if let Expression::Ref(binding) = receiver.node
-                    && let Some(Reference::Row(row, _)) = scope.get(&binding)
+                    && let Some(Reference::Row(row, _)) = scope.refs.get(&binding)
                 {
                     return Ok(format!("{row}.{}", ident(name)));
                 }
                 let receiver = self.expr(receiver, scope)?;
                 format!("struct_extract({receiver}, {})", string(name))
+            }
+            Expression::Index(input, index) => {
+                let list = self.expr(input, scope)?;
+                // DuckDB list_extract is one-based. An index at i64::MAX
+                // is already beyond every representable List.
+                let position = index.saturating_add(1).min(i64::MAX as u64);
+                format!("list_extract({list}, {position})")
+            }
+            Expression::Collect(plan) => {
+                super::validate_plan(plan, &mut Default::default())?;
+                let relation = self.relation(plan, scope)?;
+                let alias = self.local();
+                let record = row_struct(&alias, &plan.schema);
+                format!("ARRAY(SELECT {record} FROM {relation} AS {alias})")
             }
             Expression::Unary(operator, input) => {
                 let mut value = self.expr(input, scope)?;
@@ -344,10 +411,38 @@ impl Translator<'_> {
             }
             Expression::Binary(operator, left, right) => {
                 let left_sql = self.expr(left, scope)?;
+                if matches!(operator, Binary::And | Binary::Or) {
+                    let (skip, op) = if *operator == Binary::And {
+                        ("FALSE", "AND")
+                    } else {
+                        ("TRUE", "OR")
+                    };
+                    let local = self.local();
+                    let subquery = needs_subquery(right, scope);
+                    let mut inner = scope.clone();
+                    let value = if subquery {
+                        inner.guards.push(format!("{local}.v IS NOT {skip}"));
+                        format!("{local}.v")
+                    } else {
+                        local.clone()
+                    };
+                    let right_sql = self.expr(right, &inner)?;
+                    let case = format!(
+                        "CASE WHEN {value} IS {skip} THEN {skip} ELSE {value} {op} CAST({right_sql} AS BOOLEAN) END"
+                    );
+                    return Ok(if subquery {
+                        format!(
+                            "(SELECT {case} FROM (SELECT CAST({left_sql} AS BOOLEAN) AS v) AS {local})"
+                        )
+                    } else {
+                        format!(
+                            "(list_transform([CAST({left_sql} AS BOOLEAN)], lambda {local}: {case}))[1]"
+                        )
+                    });
+                }
                 let right_sql = self.expr(right, scope)?;
                 let fallback = Type::new(Kind::Integer, true);
                 let null_type = match operator {
-                    Binary::And | Binary::Or => &expr.ty,
                     _ if left.ty.kind != Kind::Null => &left.ty,
                     _ if right.ty.kind != Kind::Null => &right.ty,
                     _ if expr.ty.numeric() => &expr.ty,
@@ -381,17 +476,32 @@ impl Translator<'_> {
             Expression::Map { input, item, body } | Expression::Construct { input, item, body } => {
                 let value = self.expr(input, scope)?;
                 let local = self.local();
-                let mut scope = scope.clone();
-                scope.insert(*item, Reference::Value(local.clone()));
-                let body = self.expr(body, &scope)?;
                 let (values, suffix) = if matches!(expr.node, Expression::Map { .. }) {
                     (value, "")
                 } else {
                     (format!("[{value}]"), "[1]")
                 };
-                format!(
-                    "(list_transform({values}, lambda {local}: CASE WHEN {local} IS NULL THEN NULL ELSE {body} END)){suffix}"
-                )
+                let mut scope = scope.clone();
+                if needs_subquery(body, &scope) {
+                    let base = self.local();
+                    scope.guards.push(format!("{local}.item IS NOT NULL"));
+                    scope
+                        .refs
+                        .insert(*item, Reference::Value(format!("{local}.item")));
+                    let body = self.expr(body, &scope)?;
+                    format!(
+                        "(SELECT CASE WHEN {base}.v IS NULL THEN NULL ELSE ARRAY(
+                        SELECT CASE WHEN {local}.item IS NULL THEN NULL ELSE {body} END
+                        FROM unnest({base}.v) WITH ORDINALITY AS {local}(item, pos)
+                        ORDER BY {local}.pos) END FROM (SELECT {values} AS v) AS {base}){suffix}"
+                    )
+                } else {
+                    scope.refs.insert(*item, Reference::Value(local.clone()));
+                    let body = self.expr(body, &scope)?;
+                    format!(
+                        "(list_transform({values}, lambda {local}: CASE WHEN {local} IS NULL THEN NULL ELSE {body} END)){suffix}"
+                    )
+                }
             }
             Expression::Flatten(input) => {
                 let values = self.expr(input, scope)?;
@@ -408,19 +518,7 @@ impl Translator<'_> {
     fn binary(&mut self, operator: Binary, left: &str, right: &str, ty: &Type) -> String {
         use Binary::*;
         let symbol = match operator {
-            And | Or => {
-                // Put the right expression inside a selected CASE branch.
-                let value = self.local();
-                let (skip, sql) = if operator == And {
-                    ("FALSE", "AND")
-                } else {
-                    ("TRUE", "OR")
-                };
-                return format!(
-                    "(list_transform([CAST({left} AS BOOLEAN)], lambda {value}: \
-                     CASE WHEN {value} IS {skip} THEN {skip} ELSE {value} {sql} CAST({right} AS BOOLEAN) END))[1]"
-                );
-            }
+            And | Or => unreachable!("short-circuit expressions bind the right operand separately"),
             Div | Quotient | Remainder => {
                 // Evaluate both operands once before applying the null and zero rules.
                 let value = self.local();

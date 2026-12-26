@@ -20,10 +20,10 @@ pub fn compile(query: &str, catalog: &Catalog) -> Result<Plan> {
         if binder.named.contains_key(&name) || catalog.contains_key(&name) {
             return error(format!("relation name {name:?} is already defined"));
         }
-        let plan = Arc::new(binder.query(query)?);
+        let plan = Arc::new(binder.query(query, None)?);
         binder.named.insert(name, plan);
     }
-    binder.query(document.result)
+    binder.query(document.result, None)
 }
 
 struct Binder<'a> {
@@ -96,6 +96,19 @@ fn checked_fields(names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()
     Ok(())
 }
 
+fn check_group_key(key: &NamedExpr) -> Result<()> {
+    let hint = match key.expr.ty.kind {
+        Kind::Integer | Kind::Decimal | Kind::String | Kind::Boolean => return Ok(()),
+        Kind::Object(_) => "Select a scalar field of the Object",
+        Kind::List(_) => "Use expand before grouping by a List element",
+        Kind::Null => "Use a field or expression with a known scalar type",
+    };
+    error(format!(
+        "grouping key {:?} must be scalar. {hint}",
+        key.name
+    ))
+}
+
 impl Binder<'_> {
     fn allocate(&mut self) -> Binding {
         let binding = Binding(self.next);
@@ -120,13 +133,16 @@ impl Binder<'_> {
         Ok(Plan::scan(name, schema.clone()))
     }
 
-    fn query(&mut self, query: parser::Query) -> Result<Plan> {
+    fn query(&mut self, query: parser::Query, outer: Option<&Scope>) -> Result<Plan> {
         let mut plan = self.source(&query.source)?;
         let mut alias = query.alias;
         if let Some(name) = &alias
-            && plan.schema.iter().any(|field| field.name == *name)
+            && (plan.schema.iter().any(|field| field.name == *name)
+                || outer.is_some_and(|scope| scope.aliases.contains_key(name)))
         {
-            return error(format!("row alias {name:?} conflicts with an input field"));
+            return error(format!(
+                "row alias {name:?} conflicts with an input field or active alias"
+            ));
         }
         for stage in query.stages {
             if matches!(stage, Stage::Distinct) {
@@ -137,10 +153,11 @@ impl Binder<'_> {
                 continue;
             }
             let row = self.allocate();
-            let mut scope = Scope::new(Expr::reference(
-                row,
-                Type::object(plan.schema.clone(), false),
-            ));
+            let input = Expr::reference(row, Type::object(plan.schema.clone(), false));
+            let mut scope = match outer {
+                Some(parent) => parent.with_row(input),
+                None => Scope::new(input),
+            };
             if let Some(name) = &alias {
                 scope.bind(name.clone(), scope.row.clone())?;
             }
@@ -187,11 +204,11 @@ impl Binder<'_> {
                         },
                     }
                 }
-                Stage::Unnest { list, name } => {
+                Stage::Expand { list, name } => {
                     alias = None;
                     let list = self.value(list, &scope)?;
                     let Kind::List(element) = &list.ty.kind else {
-                        return error(format!("unnest requires a List, found {}", list.ty));
+                        return error(format!("expand requires a List, found {}", list.ty));
                     };
                     checked_fields(
                         plan.schema
@@ -203,7 +220,7 @@ impl Binder<'_> {
                     schema.push(Field::new(&name, (**element).clone()));
                     Plan {
                         schema,
-                        node: Relation::Unnest {
+                        node: Relation::Expand {
                             input: Box::new(plan),
                             row,
                             list,
@@ -218,6 +235,18 @@ impl Binder<'_> {
                     } else {
                         self.fields(keys, &scope)?
                     };
+                    for key in &keys {
+                        check_group_key(key)?;
+                    }
+                    for value in &values {
+                        if let parser::Field::Direct(name, None) = value
+                            && keys.iter().any(|key| key.name == *name)
+                        {
+                            return error(format!(
+                                "grouping key {name:?} is already in the output. Only add new aggregate fields inside the braces"
+                            ));
+                        }
+                    }
                     let aggregates = self.aggregates(values, &scope)?;
                     checked_fields(
                         keys.iter()
@@ -359,6 +388,24 @@ impl Binder<'_> {
                 let value = self.value(*value, scope)?;
                 self.dot(value, &name)
             }
+            Value::Index(value, index) => {
+                let value = self.value(*value, scope)?;
+                let Kind::List(element) = &value.ty.kind else {
+                    return error(format!("indexing requires a List, found {}", value.ty));
+                };
+                Ok(Expr::new(
+                    (**element).clone().optional(),
+                    Expression::Index(Box::new(value), index),
+                ))
+            }
+            Value::Collect(query) => {
+                let plan = self.query(*query, Some(scope))?;
+                let row = Type::object(plan.schema.clone(), false);
+                Ok(Expr::new(
+                    Type::list(row, false),
+                    Expression::Collect(Box::new(plan)),
+                ))
+            }
             Value::Unary(operator, value) => unary(operator, self.value(*value, scope)?),
             Value::Binary(operator, left, right) => binary(
                 operator,
@@ -429,32 +476,54 @@ impl Binder<'_> {
         fields: Vec<parser::Field>,
         scope: &Scope,
     ) -> Result<Vec<NamedAggregate>> {
-        fields.into_iter().map(|field| {
-            let parser::Field::Named(name, Value::Call(function, args)) = field else {
-                return error("aggregate fields must use the form name: function(arguments)");
-            };
-            let function = match function.as_str() {
-                "count" => Aggregate::Count,
-                "sum" => Aggregate::Sum,
-                "avg" => Aggregate::Avg,
-                "min" => Aggregate::Min,
-                "max" => Aggregate::Max,
-                "collect" => Aggregate::Collect,
-                _ => return error(format!("unknown aggregate {function:?}")),
-            };
-            let mut args = args.into_iter();
-            let argument = args.next().map(|value| self.value(value, scope)).transpose()?;
-            let order_by: Vec<_> = args.map(|value| self.value(value, scope)).collect::<Result<_>>()?;
-            let ty = match (function, &argument, order_by.is_empty()) {
-                (Aggregate::Count, _, true) => Type::new(Kind::Integer, false),
-                (Aggregate::Sum, Some(arg), true) if arg.ty.numeric() => arg.ty.clone().optional(),
-                (Aggregate::Avg, Some(arg), true) if arg.ty.numeric() => Type::new(Kind::Decimal, true),
-                (Aggregate::Min | Aggregate::Max, Some(arg), true) if matches!(arg.ty.kind, Kind::Integer | Kind::Decimal | Kind::String) => arg.ty.clone().optional(),
-                (Aggregate::Collect, Some(arg), false) => Type::list(arg.ty.clone(), false),
-                _ => return error("invalid aggregate arguments; collect(value, order_key, ...) requires an explicit order key"),
-            };
-            Ok(NamedAggregate { name, ty, function, argument, order_by })
-        }).collect()
+        fields
+            .into_iter()
+            .map(|field| {
+                let parser::Field::Named(name, Value::Call(function, args)) = field else {
+                    return error("aggregate fields must use the form name: function(arguments)");
+                };
+                let function = match function.as_str() {
+                    "count" => Aggregate::Count,
+                    "sum" => Aggregate::Sum,
+                    "avg" => Aggregate::Avg,
+                    "min" => Aggregate::Min,
+                    "max" => Aggregate::Max,
+                    "collect" => Aggregate::Collect,
+                    _ => return error(format!("unknown aggregate {function:?}")),
+                };
+                if function == Aggregate::Collect && args.len() != 1 {
+                    return error("collect requires exactly one value argument");
+                }
+                if args.len() > 1 {
+                    return error("invalid aggregate arguments");
+                }
+                let argument = args
+                    .into_iter()
+                    .next()
+                    .map(|value| self.value(value, scope))
+                    .transpose()?;
+                let ty = match (function, &argument) {
+                    (Aggregate::Count, _) => Type::new(Kind::Integer, false),
+                    (Aggregate::Sum, Some(arg)) if arg.ty.numeric() => arg.ty.clone().optional(),
+                    (Aggregate::Avg, Some(arg)) if arg.ty.numeric() => {
+                        Type::new(Kind::Decimal, true)
+                    }
+                    (Aggregate::Min | Aggregate::Max, Some(arg))
+                        if matches!(arg.ty.kind, Kind::Integer | Kind::Decimal | Kind::String) =>
+                    {
+                        arg.ty.clone().optional()
+                    }
+                    (Aggregate::Collect, Some(arg)) => Type::list(arg.ty.clone(), false),
+                    _ => return error("invalid aggregate arguments"),
+                };
+                Ok(NamedAggregate {
+                    name,
+                    ty,
+                    function,
+                    argument,
+                })
+            })
+            .collect()
     }
 }
 

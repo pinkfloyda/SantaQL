@@ -1,0 +1,27 @@
+Order
+| expand lineItems as item
+{ orderId: id, sku: item.sku, qty: item.qty } as Lines
+
+Order [o] {
+    id,
+    firstSku: lineItems[0].sku,
+    items: collect(
+        Lines
+        | filter orderId == o.id
+        { sku, qty }
+        | order by sku
+    ),
+    largest: collect(
+        Lines
+        | filter orderId == o.id
+        | order by qty desc, sku
+        | limit 1
+        { sku, qty }
+    )[0],
+    itemCount: collect(
+        Lines
+        | filter orderId == o.id
+        | stats { n: count() }
+    )[0].n,
+}
+| order by id

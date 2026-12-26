@@ -37,6 +37,16 @@ fn bag(mut rows: Vec<Value>) -> Vec<Value> {
 }
 
 fn check(database: &Database, query: &str, expected: Vec<Value>, direct: &str) {
+    check_result(database, query, expected, direct, None);
+}
+
+fn check_result(
+    database: &Database,
+    query: &str,
+    expected: Vec<Value>,
+    direct: &str,
+    collected: Option<&str>,
+) {
     let plan = database
         .plan(query)
         .unwrap_or_else(|error| panic!("{error}\n{query}"));
@@ -45,8 +55,22 @@ fn check(database: &Database, query: &str, expected: Vec<Value>, direct: &str) {
         .execute(&plan)
         .unwrap_or_else(|error| panic!("{error}\n{lowered}"));
     let direct = sql_rows(&Connection::open_in_memory().unwrap(), direct);
-    assert_eq!(bag(direct), bag(expected.clone()), "direct SQL for {query}");
-    assert_eq!(bag(actual), bag(expected), "SantaQL lowered to {lowered}");
+    // Compare only the specified collection in any order. Lists inside its elements
+    // still have meaningful positions, as do all other List-valued fields.
+    let normalize = |mut rows: Vec<Value>| {
+        if let Some(field) = collected {
+            for row in &mut rows {
+                row[field]
+                    .as_array_mut()
+                    .unwrap()
+                    .sort_by_cached_key(Value::to_string);
+            }
+        }
+        bag(rows)
+    };
+    let expected = normalize(expected);
+    assert_eq!(normalize(direct), expected, "direct SQL for {query}");
+    assert_eq!(normalize(actual), expected, "SantaQL lowered to {lowered}");
 }
 
 struct TempDir(PathBuf);
@@ -132,6 +156,166 @@ fn canonical_query_matches_json_and_nested_parquet_and_direct_sql() {
 }
 
 #[test]
+fn nested_lists_preserve_shape_and_bind_each_immediate_item() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Catalog.jsonl");
+    fs::write(
+        &path,
+        r#"{"id":1,"groups":[[{"sku":"A"},{"sku":"A"},null],[],null,[{"sku":"C"}]]}
+{"id":2,"groups":[]}
+{"id":3,"groups":null}
+{"id":4,"groups":[null]}"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_json_auto({})", quote(&path));
+    check(
+        &database,
+        "Catalog [c] { id, codes: groups.sku, groups [g] {
+            products: g [p] { code: p.sku, parent: c.id }
+        } }",
+        vec![
+            json!({"id":1,"codes":[["A","A",null],[],null,["C"]],"groups":[
+                {"products":[{"code":"A","parent":1},{"code":"A","parent":1},null]},
+                {"products":[]},null,{"products":[{"code":"C","parent":1}]}
+            ]}),
+            json!({"id":2,"codes":[],"groups":[]}),
+            json!({"id":3,"codes":null,"groups":null}),
+            json!({"id":4,"codes":[null],"groups":[null]}),
+        ],
+        &format!(
+            "SELECT id, list_transform(c.groups, lambda g: list_transform(g, lambda p: p.sku)) AS codes,
+             list_transform(c.groups, lambda g: CASE WHEN g IS NOT NULL THEN struct_pack(
+                 products := list_transform(g, lambda p: CASE WHEN p IS NOT NULL THEN
+                     struct_pack(code := p.sku, parent := c.id) END)
+             ) END) AS groups FROM {source} c"
+        ),
+    );
+    database.plan("Catalog { groups [g] { sku } }").unwrap_err();
+
+    // A null entry must skip the body even when the body does not reference it.
+    check(
+        &database,
+        "Catalog | filter id > 1 { id, groups { value: 1 / 0 } }",
+        vec![
+            json!({"id":2,"groups":[]}),
+            json!({"id":3,"groups":null}),
+            json!({"id":4,"groups":[null]}),
+        ],
+        &format!("SELECT id, groups FROM {source} WHERE id > 1"),
+    );
+}
+
+#[test]
+fn three_valued_logic_covers_every_pair_and_nullable_guards() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Flags.json");
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    let states = [Some(true), Some(false), None];
+    for a in states {
+        for b in states {
+            inputs.push(json!({"a":a,"b":b}));
+            let and = match (a, b) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            let or = match (a, b) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            };
+            expected.push(json!({"a":a,"b":b,"conj":and,"disj":or,"neg":a.map(|v| !v)}));
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&inputs).unwrap()).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    check(
+        &database,
+        "Flags { a, b, conj: a and b, disj: a or b, neg: not a }",
+        expected,
+        &format!(
+            "SELECT a, b, a AND b AS conj, a OR b AS disj, NOT a AS neg FROM read_json_auto({})",
+            quote(&path)
+        ),
+    );
+    for op in ["and", "or"] {
+        let query = format!("Flags | filter a is null {{ result: a {op} 1 / 0 > 0 }}");
+        let error = database.run(&query).expect_err(&query);
+        assert!(error.to_string().contains("division by zero"), "{error}");
+    }
+}
+
+#[test]
+fn quoted_field_names_and_nullable_scalar_projections_match_direct_sql() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Prices.json");
+    fs::write(
+        &path,
+        r#"[{"vendor.city":"Paris","vendor":{"city":"Lyon"},"unit-price":125},
+            {"vendor":null,"unit-price":null}]"#,
+    )
+    .unwrap();
+    check(
+        &Database::open_folder(&temp.0).unwrap(),
+        "Prices { flat: `vendor.city`, nested: vendor.city, `unit-price` p { amount: p, tax: p * 0.08 } }",
+        serde_json::from_str(
+            r#"[
+            {"flat":"Paris","nested":"Lyon","unit-price":{"amount":125,"tax":10.000000000}},
+            {"flat":null,"nested":null,"unit-price":null}
+        ]"#,
+        )
+        .unwrap(),
+        &format!(
+            r#"SELECT "vendor.city" AS flat, vendor.city AS nested,
+                CASE WHEN "unit-price" IS NOT NULL THEN struct_pack(
+                    amount := "unit-price", tax := ("unit-price" * 0.08)::DECIMAL(38,9)
+                ) END AS "unit-price" FROM read_json_auto({})"#,
+            quote(&path)
+        ),
+    );
+}
+
+#[test]
+fn filtered_relation_can_be_reused_on_both_sides_of_a_join() {
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    check(
+        &Database::open_folder(examples()).unwrap(),
+        "Product | filter active as Active
+         Active [p] | join Active [q] on p.sku == q.sku and p.stock < q.stock
+         { sku, gap: q.stock - stock }",
+        vec![json!({"sku":"A","gap":7})],
+        &format!(
+            "WITH available AS (SELECT * FROM {source} WHERE active)
+             SELECT p.sku, q.stock - p.stock AS gap FROM available p
+             JOIN available q ON p.sku = q.sku AND p.stock < q.stock"
+        ),
+    );
+}
+
+#[test]
+fn grouping_stock_before_joining_preserves_one_row_per_order_line() {
+    let products = quote(&examples().join("Product.csv"));
+    let orders = quote(&examples().join("Order.json"));
+    check(
+        &Database::open_folder(examples()).unwrap(),
+        include_str!("../examples/availability.santaql"),
+        vec![
+            json!({"id":"O1","sku":"A","ordered":5,"available":13,"value":50}),
+            json!({"id":"O1","sku":"B","ordered":1,"available":null,"value":20}),
+        ],
+        &format!(
+            "WITH stock AS (SELECT sku, sum(stock) AS units FROM read_csv_auto({products})
+                            WHERE active GROUP BY sku)
+             SELECT o.id, i.sku, i.qty AS ordered, s.units AS available, i.price * i.qty AS value
+             FROM read_json_auto({orders}) o CROSS JOIN UNNEST(o.lineItems) AS lines(i)
+             LEFT JOIN stock s ON i.sku = s.sku ORDER BY o.id, i.sku"
+        ),
+    );
+}
+
+#[test]
 fn mixed_folder_supports_csv_json_and_relational_parquet_joins() {
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
     let orders = format!("read_json_auto({})", quote(&examples().join("Order.json")));
@@ -185,7 +369,7 @@ fn mixed_folder_supports_csv_json_and_relational_parquet_joins() {
     let backup = quote(&temp.0.join("Backup.csv"));
     check(
         &database,
-        "Order | unnest lineItems as item \
+        "Order | expand lineItems as item \
          | join Product [p] on item.sku == p.sku and p.active \
          | join Backup [b] on item.sku == b.sku and p.stock == b.stock \
          { orderId: id, sku: item.sku, category: p.category, stock: b.stock }",
@@ -200,10 +384,236 @@ fn mixed_folder_supports_csv_json_and_relational_parquet_joins() {
 }
 
 #[test]
-fn grouped_aggregates_and_ordered_collection_match_direct_sql() {
+fn nested_parquet_orders_join_prices_csv_stock_and_jsonl_customers() {
+    let folder = examples().with_file_name("mixed");
+    let database = Database::open_folder(&folder).unwrap();
+    let orders = quote(&folder.join("Orders.parquet"));
+    let prices = quote(&folder.join("Prices.parquet"));
+    let inventory = quote(&folder.join("Inventory.csv"));
+    let customers = quote(&folder.join("Customers.jsonl"));
+    let query = include_str!("../examples/mixed.santaql");
+    let direct = format!(
+        "WITH stock AS (
+            SELECT sku, sum(units) AS units FROM read_csv_auto({inventory}) WHERE active GROUP BY sku
+         )
+         SELECT o.id, c.profile.name AS customer, i.sku, i.qty,
+                list_transform(i.shipments, lambda s: s.qty) AS shipped,
+                w.units AS available, (i.qty * p.price)::DECIMAL(38,9) AS value
+         FROM read_parquet({orders}) o CROSS JOIN UNNEST(o.items) AS lines(i)
+         LEFT JOIN read_parquet({prices}) p ON p.sku = i.sku
+         LEFT JOIN stock w ON w.sku = i.sku
+         LEFT JOIN read_json_auto({customers}) c ON c.id = o.customerId
+         ORDER BY o.id, i.sku, i.qty"
+    );
+    let expected: Vec<Value> = serde_json::from_str(r#"[
+        {"id":"O1","customer":"Ada","sku":"A","qty":2,"shipped":[1,1],"available":13,"value":25.000000000},
+        {"id":"O1","customer":"Ada","sku":"B","qty":1,"shipped":[],"available":null,"value":7.250000000},
+        {"id":"O2","customer":null,"sku":"A","qty":1,"shipped":[1],"available":13,"value":12.500000000},
+        {"id":"O2","customer":null,"sku":"X","qty":3,"shipped":null,"available":4,"value":null},
+        {"id":"O3","customer":"Sam","sku":null,"qty":2,"shipped":[null],"available":null,"value":null},
+        {"id":"O3","customer":"Sam","sku":null,"qty":null,"shipped":null,"available":null,"value":null}
+    ]"#).unwrap();
+    assert_eq!(
+        sql_rows(&Connection::open_in_memory().unwrap(), &direct),
+        expected
+    );
+    assert_eq!(database.run(query).unwrap(), expected);
+
+    check(
+        &database,
+        &format!("{query} | stats {{ lines: count(), priced: count(value), total: sum(value) }}"),
+        serde_json::from_str(r#"[{"lines":6,"priced":3,"total":44.750000000}]"#).unwrap(),
+        &format!(
+            "SELECT count(*) AS lines, count(value) AS priced, sum(value) AS total FROM ({direct})"
+        ),
+    );
+}
+
+#[test]
+fn parquet_inner_join_excludes_null_keys_and_raw_stock_multiplies_matches() {
+    let folder = examples().with_file_name("mixed");
+    let database = Database::open_folder(&folder).unwrap();
+    let orders = quote(&folder.join("Orders.parquet"));
+    let prices = quote(&folder.join("Prices.parquet"));
+    let inventory = quote(&folder.join("Inventory.csv"));
+    check(
+        &database,
+        "Orders | expand items as item | join Prices [p] on item.sku == p.sku
+         | group by item.sku { units: sum(item.qty), total: sum(item.qty * p.price) }",
+        serde_json::from_str(
+            r#"[
+            {"sku":"A","units":3,"total":37.500000000},
+            {"sku":"B","units":1,"total":7.250000000}
+        ]"#,
+        )
+        .unwrap(),
+        &format!(
+            "SELECT i.sku, sum(i.qty) AS units, sum(i.qty * p.price)::DECIMAL(38,9) AS total
+             FROM read_parquet({orders}) o CROSS JOIN UNNEST(o.items) AS lines(i)
+             JOIN read_parquet({prices}) p ON p.sku = i.sku GROUP BY i.sku"
+        ),
+    );
+    // Both orders containing A match two active warehouses each.
+    check(
+        &database,
+        "Orders | expand items as item
+         | left join Prices [p] on item.sku == p.sku
+         | left join Inventory [w] on item.sku == w.sku and w.active
+         | stats { lines: count(), priced: count(p.price), total: sum(item.qty * p.price) }",
+        serde_json::from_str(r#"[{"lines":8,"priced":5,"total":82.250000000}]"#).unwrap(),
+        &format!(
+            "SELECT count(*) AS lines, count(p.price) AS priced, sum(i.qty * p.price)::DECIMAL(38,9) AS total
+             FROM read_parquet({orders}) o CROSS JOIN UNNEST(o.items) AS lines(i)
+             LEFT JOIN read_parquet({prices}) p ON p.sku = i.sku
+             LEFT JOIN read_csv_auto({inventory}) w ON w.sku = i.sku AND w.active"
+        ),
+    );
+}
+
+#[test]
+fn grouping_distinguishes_a_path_from_a_literal_dotted_field() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Sales.json");
+    fs::write(
+        &path,
+        r#"[
+        {"item":{"sku":"A"},"item.sku":"external"},
+        {"item":{"sku":"A"},"item.sku":"external"},
+        {"item":{"sku":"A"},"item.sku":"other"}
+    ]"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_json_auto({})", quote(&path));
+    check(
+        &database,
+        "Sales | group by item.sku, `item.sku` { n: count() }
+         { sku, original: `item.sku`, n }",
+        vec![
+            json!({"sku":"A","original":"external","n":2}),
+            json!({"sku":"A","original":"other","n":1}),
+        ],
+        &format!(
+            r#"SELECT s.item.sku AS sku, s."item.sku" AS original, count(*) AS n
+                    FROM {source} s GROUP BY s.item.sku, s."item.sku""#
+        ),
+    );
+    check(
+        &database,
+        "Sales | group by item.sku as `item.sku` { n: count() } { `item.sku`, n }",
+        vec![json!({"item.sku":"A","n":3})],
+        &format!(
+            r#"SELECT s.item.sku AS "item.sku", count(*) AS n
+                    FROM {source} s GROUP BY s.item.sku"#
+        ),
+    );
+}
+
+#[test]
+fn group_by_aliases_and_multiple_keys_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
     check(
+        &database,
+        "Product | group by category dept, active { units: sum(stock) }",
+        vec![
+            json!({"dept":"Books","active":false,"units":0}),
+            json!({"dept":"Books","active":true,"units":8}),
+            json!({"dept":"Hardware","active":true,"units":13}),
+        ],
+        &format!(
+            "SELECT category AS dept, active, sum(stock) AS units FROM {source} GROUP BY category, active"
+        ),
+    );
+    check(
+        &database,
+        "Product [p] | group by p.category as dept, p.stock // 5 bucket
+         { units: sum(p.stock) } as Totals
+         Totals | filter bucket > 0 { dept, doubled: units * 2 }",
+        vec![
+            json!({"dept":"Books","doubled":16}),
+            json!({"dept":"Hardware","doubled":20}),
+        ],
+        &format!(
+            "SELECT category AS dept, sum(stock) * 2 AS doubled FROM {source}
+                  GROUP BY category, stock // 5 HAVING stock // 5 > 0"
+        ),
+    );
+}
+
+#[test]
+fn stats_and_groups_count_containers_and_collect_whole_values() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Batch.json");
+    fs::write(
+        &path,
+        r#"[
+        {"owner":{"name":"Ada"},"items":[2,1]},
+        {"owner":{"name":null},"items":[]},
+        {"owner":{},"items":[null]},
+        {"owner":null,"items":null}
+    ]"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_json_auto({})", quote(&path));
+    check_result(
+        &db,
+        "Batch | stats { batches: count(), owners: count(owner), names: count(owner.name),
+            lists: count(items), positions: sum(length(items)), contents: collect(items) }",
+        vec![json!({"batches":4,"owners":3,"names":1,"lists":3,"positions":3,
+            "contents":[[2,1],[],[null],null]})],
+        &format!("SELECT count(*) AS batches, count(owner) AS owners, count(owner.name) AS names,
+            count(items) AS lists, sum(len(items)) AS positions, list(items) AS contents FROM {source}"),
+        Some("contents"),
+    );
+    check_result(
+        &db,
+        "Batch | group by owner.name { owners: count(owner), lists: count(items), people: collect(owner) }",
+        vec![
+            json!({"name":"Ada","owners":1,"lists":1,"people":[{"name":"Ada"}]}),
+            json!({"name":null,"owners":2,"lists":2,"people":[{"name":null},{"name":null},null]}),
+        ],
+        &format!(
+            "SELECT owner.name AS name, count(owner) AS owners, count(items) AS lists,
+            list(owner) AS people FROM {source} GROUP BY owner.name"
+        ),
+        Some("people"),
+    );
+}
+
+#[test]
+fn stats_summarizes_the_entire_input_and_supports_following_projections() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    check_result(
+        &database,
+        include_str!("../examples/stats.santaql"),
+        serde_json::from_str(r#"[{"products":3,"units":21,"meanStock":7.000000000,
+            "leastStock":3,"mostStock":10,"skus":["A","C","A"]}]"#).unwrap(),
+        &format!("SELECT count(*) AS products, sum(stock) AS units, avg(stock)::DECIMAL(38,9) AS meanStock,
+            min(stock) AS leastStock, max(stock) AS mostStock, list(sku) AS skus
+            FROM {source} WHERE active"),
+        Some("skus"),
+    );
+    check(
+        &database,
+        "Product | group by category { units: sum(stock) }
+         | stats { categories: count(), low: min(units), high: max(units) }
+         { categories, spread: high - low }",
+        vec![json!({"categories":2,"spread":5})],
+        &format!(
+            "SELECT count(*) AS categories, max(units) - min(units) AS spread
+            FROM (SELECT sum(stock) AS units FROM {source} GROUP BY category)"
+        ),
+    );
+}
+
+#[test]
+fn grouped_aggregates_and_collection_match_direct_sql() {
+    let database = Database::open_folder(examples()).unwrap();
+    let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
+    check_result(
         &database,
         include_str!("../examples/group.santaql"),
         vec![
@@ -211,22 +621,23 @@ fn grouped_aggregates_and_ordered_collection_match_direct_sql() {
             json!({"category":"Books","products":1,"units":8,"leastStock":8,"mostStock":8,"skus":["C"]}),
         ],
         &format!(
-            "SELECT category, count(*) AS products, sum(stock) AS units, min(stock) AS leastStock, max(stock) AS mostStock, list(sku ORDER BY stock, sku) AS skus FROM {source} WHERE active GROUP BY category"
+            "SELECT category, count(*) AS products, sum(stock) AS units, min(stock) AS leastStock, max(stock) AS mostStock, list(sku) AS skus FROM {source} WHERE active GROUP BY category"
         ),
+        Some("skus"),
     );
-    let query = "Product | filter false | aggregate { records: count(), nonNull: count(stock), total: sum(stock), mean: avg(stock), values: collect(sku, stock) }";
+    let query = "Product | filter false | stats { records: count(), nonNull: count(stock), total: sum(stock), mean: avg(stock), values: collect(sku) }";
     check(
         &database,
         query,
         vec![json!({"records":0,"nonNull":0,"total":null,"mean":null,"values":[]})],
         &format!(
-            "SELECT count(*) AS records, count(stock) AS nonNull, sum(stock) AS total, avg(stock) AS mean, coalesce(list(sku ORDER BY stock, sku), []) AS \"values\" FROM {source} WHERE false"
+            "SELECT count(*) AS records, count(stock) AS nonNull, sum(stock) AS total, avg(stock) AS mean, coalesce(list(sku), []) AS \"values\" FROM {source} WHERE false"
         ),
     );
 }
 
 #[test]
-fn flatten_and_unnest_retain_duplicates_and_null_elements() {
+fn flatten_and_expand_retain_duplicates_and_null_elements() {
     let temp = TempDir::new();
     let path = temp.0.join("Nested.jsonl");
     fs::write(
@@ -252,7 +663,7 @@ fn flatten_and_unnest_retain_duplicates_and_null_elements() {
         ],
         &direct,
     );
-    let query = "Nested { id, vals: flatten(groups) } | unnest vals as item { id, item }";
+    let query = "Nested { id, vals: flatten(groups) } | expand vals as item { id, item }";
     let mut rows = ["x", "x", "y"]
         .into_iter()
         .map(|item| json!({"id":"A","item":item}))
@@ -432,20 +843,347 @@ fn distinct_and_ordered_limit_match_direct_sql_including_row_order() {
     assert_eq!(database.run(query).unwrap(), expected);
     check(
         &database,
-        "Product | limit 2 | aggregate { rows: count() }",
+        "Product | limit 2 | stats { rows: count() }",
         vec![json!({"rows":2})],
         &format!("SELECT count(*) AS rows FROM (SELECT * FROM {source} LIMIT 2)"),
     );
 }
 
 #[test]
-fn named_relation_collects_whole_rows_and_unnests_back_into_a_bag() {
+fn dot_and_braces_keep_positions_while_filter_selects_parent_rows() {
+    let folder = examples().with_file_name("collections");
+    let database = Database::open_folder(&folder).unwrap();
+    let source = format!("read_json_auto({})", quote(&folder.join("Batch.json")));
+    check(
+        &database,
+        "Batch { id, name: owner.name, codes: items.code }",
+        vec![
+            json!({"id":1,"name":"Ada","codes":["B","A","A",null]}),
+            json!({"id":2,"name":null,"codes":[]}),
+            json!({"id":3,"name":"Bo","codes":null}),
+            json!({"id":4,"name":null,"codes":[null]}),
+        ],
+        &format!(
+            "SELECT id, owner.name AS name, list_transform(items, lambda i: i.code) AS codes FROM {source}"
+        ),
+    );
+    check(
+        &database,
+        "Batch as [b] | filter b.active {
+            id, owner as o { who: o.name }, items as [i] { batch: b.id, code: i.code }
+        }",
+        vec![
+            json!({"id":1,"owner":{"who":"Ada"},"items":[
+                {"batch":1,"code":"B"},{"batch":1,"code":"A"},{"batch":1,"code":"A"},null
+            ]}),
+            json!({"id":2,"owner":null,"items":[]}),
+        ],
+        &format!("SELECT id, CASE WHEN owner IS NOT NULL THEN struct_pack(who := owner.name) END AS owner,
+            list_transform(items, lambda i: CASE WHEN i IS NOT NULL THEN
+                struct_pack(batch := b.id, code := i.code) END) AS items FROM {source} b WHERE active"),
+    );
+}
+
+#[test]
+fn whole_row_collection_round_trips_nested_lists_and_duplicate_rows() {
+    let folder = examples().with_file_name("collections");
+    let database = Database::open_folder(&folder).unwrap();
+    let source = format!("read_json_auto({})", quote(&folder.join("Batch.json")));
+    let packed = "Batch [b] | stats { batches: collect(b) }";
+    check_result(
+        &database,
+        &format!("{packed} {{ batches {{ id, codes: items.code }} }}"),
+        vec![json!({"batches":[
+            {"id":1,"codes":["B","A","A",null]}, {"id":2,"codes":[]},
+            {"id":3,"codes":null}, {"id":4,"codes":[null]}
+        ]})],
+        &format!(
+            "SELECT list(struct_pack(id := id, codes := list_transform(items, lambda i: i.code))) AS batches FROM {source}"
+        ),
+        Some("batches"),
+    );
+    let rows = database.run("Batch").unwrap();
+    check(
+        &database,
+        &format!("{packed} | expand batches as b {{ ...b }}"),
+        rows,
+        &format!("SELECT * FROM {source}"),
+    );
+    check(
+        &database,
+        "Batch { active } as Flags
+         Flags [f] | stats { flags: collect(f) }
+         | expand flags as flag { ...flag }",
+        vec![
+            json!({"active":true}),
+            json!({"active":true}),
+            json!({"active":false}),
+            json!({"active":null}),
+        ],
+        &format!("SELECT active FROM {source}"),
+    );
+}
+
+#[test]
+fn expand_removes_one_list_level_while_flatten_keeps_a_null_inner_list_position() {
+    let folder = examples().with_file_name("collections");
+    let database = Database::open_folder(&folder).unwrap();
+    let source = format!("read_json_auto({})", quote(&folder.join("Batch.json")));
+    let lists = "Batch | stats { codes: collect(items.code) }";
+    let once = format!("{lists} | expand codes as entry");
+    check(
+        &database,
+        &format!("{once} {{ entry }}"),
+        vec![
+            json!({"entry":["B","A","A",null]}),
+            json!({"entry":[]}),
+            json!({"entry":null}),
+            json!({"entry":[null]}),
+        ],
+        &format!("SELECT list_transform(items, lambda i: i.code) AS entry FROM {source}"),
+    );
+    check(
+        &database,
+        &format!("{once} | expand entry as code {{ code }}"),
+        vec![
+            json!({"code":"A"}),
+            json!({"code":"A"}),
+            json!({"code":"B"}),
+            json!({"code":null}),
+            json!({"code":null}),
+        ],
+        &format!("SELECT i.code AS code FROM {source} CROSS JOIN UNNEST(items) u(i)"),
+    );
+    check_result(
+        &database,
+        &format!("{lists} {{ codes: flatten(codes) }}"),
+        vec![json!({"codes":["B","A","A",null,null,null]})],
+        &format!(
+            "SELECT flatten(list(coalesce(list_transform(items, lambda i: i.code), [NULL]))) AS codes FROM {source}"
+        ),
+        Some("codes"),
+    );
+}
+
+#[test]
+fn expand_then_collect_retains_duplicates_and_only_nonempty_groups() {
+    let folder = examples().with_file_name("collections");
+    let database = Database::open_folder(&folder).unwrap();
+    let source = format!("read_json_auto({})", quote(&folder.join("Batch.json")));
+    let expanded = "Batch | expand items as i";
+    let rows = vec![
+        json!({"id":1,"code":"B"}),
+        json!({"id":1,"code":"A"}),
+        json!({"id":1,"code":"A"}),
+        json!({"id":1,"code":null}),
+        json!({"id":4,"code":null}),
+    ];
+    let direct = format!("SELECT id, i.code AS code FROM {source} CROSS JOIN UNNEST(items) u(i)");
+    check(
+        &database,
+        &format!("{expanded} {{ id, code: i.code }}"),
+        rows.clone(),
+        &direct,
+    );
+    let grouped = format!("{expanded} | group by id {{ codes: collect(i.code) }}");
+    check_result(
+        &database,
+        &grouped,
+        vec![
+            json!({"id":1,"codes":["A","A","B",null]}),
+            json!({"id":4,"codes":[null]}),
+        ],
+        &format!(
+            "SELECT id, list(i.code) AS codes
+            FROM {source} CROSS JOIN UNNEST(items) u(i) GROUP BY id"
+        ),
+        Some("codes"),
+    );
+    check(
+        &database,
+        &format!("{grouped} | expand codes as code {{ id, code }}"),
+        rows,
+        &direct,
+    );
+    check(
+        &database,
+        &format!("{expanded} | filter i.qty == 1 {{ id, code: i.code }}"),
+        vec![json!({"id":1,"code":"A"}); 2],
+        &format!("{direct} WHERE i.qty = 1"),
+    );
+}
+
+#[test]
+fn collect_skips_sorting_and_returns_an_empty_list_for_empty_input() {
+    let folder = examples().with_file_name("collections");
+    let database = Database::open_folder(&folder).unwrap();
+    let source = format!("read_json_auto({})", quote(&folder.join("Batch.json")));
+    let query = "Batch | expand items as i | group by id { codes: collect(i.code) }";
+    let plan = database.plan(query).unwrap();
+    assert!(!database.sql(&plan).unwrap().contains("ORDER BY"));
+    check(
+        &database,
+        "Batch | filter false | stats { ids: collect(id) }",
+        vec![json!({"ids":[]})],
+        &format!("SELECT coalesce(list(id), []) AS ids FROM {source} WHERE false"),
+    );
+}
+
+#[test]
+fn a_list_field_and_a_join_source_can_share_a_name() {
+    let database = Database::open_folder(examples()).unwrap();
+    let query = "Order { id, Product: lineItems } as Local
+        Local | expand Product as i
+        | join Product [p] on i.sku == p.sku
+        { id, sku: i.sku, stock: p.stock } | order by sku asc, stock desc";
+    let direct = format!(
+        "SELECT o.id, i.sku, p.stock FROM read_json_auto({}) o
+         CROSS JOIN UNNEST(o.lineItems) u(i) JOIN read_csv_auto({}) p ON i.sku = p.sku
+         ORDER BY i.sku ASC, p.stock DESC",
+        quote(&examples().join("Order.json")),
+        quote(&examples().join("Product.csv"))
+    );
+    let expected = vec![
+        json!({"id":"O1","sku":"A","stock":10}),
+        json!({"id":"O1","sku":"A","stock":3}),
+        json!({"id":"O1","sku":"B","stock":0}),
+    ];
+    assert_eq!(database.run(query).unwrap(), expected);
+    assert_eq!(
+        sql_rows(&Connection::open_in_memory().unwrap(), &direct),
+        expected
+    );
+    check(
+        &database,
+        "Order { id, Product: lineItems } as Local Local { id, items: (Product { sku }) }",
+        vec![
+            json!({"id":"O1","items":[{"sku":"A"},{"sku":"B"}]}),
+            json!({"id":"O2","items":[]}),
+        ],
+        &format!(
+            "SELECT id, list_transform(lineItems, lambda i: struct_pack(sku := i.sku)) AS items
+                  FROM read_json_auto({})",
+            quote(&examples().join("Order.json"))
+        ),
+    );
+    database
+        .plan("Order { items: (Product { sku }) }")
+        .unwrap_err();
+}
+
+#[test]
+fn nested_queries_collect_records_and_extract_one_per_parent() {
+    let source = format!("read_json_auto({})", quote(&examples().join("Order.json")));
+    check(
+        &Database::open_folder(examples()).unwrap(),
+        include_str!("../examples/nested.santaql"),
+        vec![
+            json!({"id":"O1","firstSku":"A","items":[{"sku":"A","qty":5},{"sku":"B","qty":1}],
+                   "largest":{"sku":"A","qty":5},"itemCount":2}),
+            json!({"id":"O2","firstSku":null,"items":[],"largest":null,"itemCount":0}),
+        ],
+        &format!(
+            "SELECT id, lineItems[1].sku AS firstSku,
+            ARRAY(SELECT struct_pack(sku := i.sku, qty := i.qty)
+                  FROM unnest(o.lineItems) u(i) ORDER BY i.sku) AS items,
+            (SELECT struct_pack(sku := i.sku, qty := i.qty) FROM unnest(o.lineItems) u(i)
+             ORDER BY i.qty DESC, i.sku LIMIT 1) AS largest,
+            len(lineItems) AS itemCount FROM {source} o"
+        ),
+    );
+}
+
+#[test]
+fn list_indices_preserve_nested_positions_and_return_null_when_absent() {
+    let folder = examples().with_file_name("mixed");
+    check(
+        &Database::open_folder(&folder).unwrap(),
+        "Orders { id, first: items[0].sku, second: items [1].sku,
+                  shipment: items[0].shipments[1].qty, viaDot: items.shipments.qty[0][1],
+                  absent: items[100], literal: [1, null, 3][0] }",
+        vec![
+            json!({"id":"O1","first":"A","second":"B","shipment":1,"viaDot":1,"absent":null,"literal":1}),
+            json!({"id":"O2","first":"A","second":"X","shipment":null,"viaDot":null,"absent":null,"literal":1}),
+            json!({"id":"O3","first":null,"second":null,"shipment":null,"viaDot":null,"absent":null,"literal":1}),
+            json!({"id":"O4","first":null,"second":null,"shipment":null,"viaDot":null,"absent":null,"literal":1}),
+            json!({"id":"O5","first":null,"second":null,"shipment":null,"viaDot":null,"absent":null,"literal":1}),
+        ],
+        &format!(
+            "SELECT id, items[1].sku AS first, items[2].sku AS second,
+            items[1].shipments[2].qty AS shipment, items[1].shipments[2].qty AS viaDot,
+            items[101] AS absent, 1 AS literal FROM read_parquet({})",
+            quote(&folder.join("Orders.parquet"))
+        ),
+    );
+}
+
+#[test]
+fn collect_resolves_the_relation_even_when_a_local_list_shares_its_name() {
+    let db = Database::open_folder(examples()).unwrap();
+    let query = "Order { id, Product: lineItems } as Local
+        Local { id, local: Product.sku, external: collect(Product { sku } | order by sku).sku }
+        | order by id";
+    assert_eq!(
+        db.run(query).unwrap(),
+        [
+            json!({"id":"O1","local":["A","B"],"external":["A","A","B","C"]}),
+            json!({"id":"O2","local":[],"external":["A","A","B","C"]}),
+        ]
+    );
+}
+
+#[test]
+fn collection_inside_a_list_map_preserves_outer_aliases_nulls_and_duplicates() {
+    let temp = TempDir::new();
+    fs::copy(
+        examples().with_file_name("collections/Batch.json"),
+        temp.0.join("Batch.json"),
+    )
+    .unwrap();
+    fs::copy(examples().join("Product.csv"), temp.0.join("Product.csv")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let query = "Batch [b] { id, items [i] {
+        code, best: collect(Product | filter sku == i.code and active
+                            | order by stock desc | limit 1 { stock, parent: b.id })[0]
+    } } | order by id";
+    assert_eq!(
+        db.run(query).unwrap(),
+        [
+            json!({"id":1,"items":[{"code":"B","best":null},
+              {"code":"A","best":{"stock":10,"parent":1}},
+              {"code":"A","best":{"stock":10,"parent":1}},null]}),
+            json!({"id":2,"items":[]}),
+            json!({"id":3,"items":null}),
+            json!({"id":4,"items":[null]}),
+        ]
+    );
+}
+
+#[test]
+fn nested_queries_respect_skipped_branches_and_null_receivers() {
+    let db = Database::open_folder(examples()).unwrap();
+    let query = "Order | filter customer is null {
+        customer { x: collect(Product { n: 1 / stock }) },
+        a: false and length(collect(Product { n: 1 / stock })) > 0,
+        b: true or length(collect(Product { n: 1 / stock })) > 0
+    }";
+    assert_eq!(
+        db.run(query).unwrap(),
+        [json!({"customer":null,"a":false,"b":true})]
+    );
+    let err = db
+        .run("Order { a: null and length(collect(Product { n: 1 / stock })) > 0 }")
+        .unwrap_err();
+    assert!(err.to_string().contains("division by zero"), "{err}");
+}
+
+#[test]
+fn named_relation_collects_whole_rows_and_expands_back_into_a_bag() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));
-    let query = "Product [p] | aggregate { products: collect(p, p.stock) } as Packed Packed | unnest products as product { ...product }";
-    let direct = format!(
-        "SELECT unnest(item) FROM (SELECT unnest(list(p ORDER BY p.stock)) AS item FROM {source} p)"
-    );
+    let query = "Product [p] | stats { products: collect(p) } as Packed Packed | expand products as product { ...product }";
+    let direct =
+        format!("SELECT unnest(item) FROM (SELECT unnest(list(p)) AS item FROM {source} p)");
     let expected = sql_rows(
         &Connection::open_in_memory().unwrap(),
         &format!("SELECT * FROM {source}"),
@@ -476,13 +1214,153 @@ fn cli_exposes_rows_plan_and_duckdb_sql() {
     let rows: Vec<Value> = serde_json::from_str(&cli(None)).unwrap();
     let expected = serde_json::from_str(include_str!("fixtures/order-result.json")).unwrap();
     assert_eq!(bag(rows), bag(expected));
-    assert!(cli(Some("--plan")).contains("Project %0 -> Bag"));
+    let plan = cli(Some("--plan"));
+    assert!(plan.starts_with("Project %0\n"));
+    assert!(plan.contains("customerName = %0.customer.name"));
+    assert!(plan.contains("Result: Bag<{id: String, customerName: String,"));
+    assert!(!plan.contains('?'));
     let sql = cli(Some("--sql"));
     assert!(sql.contains("AS MATERIALIZED") && sql.contains("list_transform"));
     Connection::open_in_memory()
         .unwrap()
         .execute_batch(&sql)
         .unwrap();
+}
+
+#[test]
+fn cli_scan_prints_each_relation_and_its_nested_schema() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Booking.csv"), "id,nights\nB1,2\nB2,3\n").unwrap();
+    fs::write(temp.0.join("Room rates.json"), "[]").unwrap();
+    fs::write(
+        temp.0.join("Room rates.schema.json"),
+        r#"{"address":{"city":"String"},"room.groups":[[{"nightly":"Decimal"}]]}"#,
+    )
+    .unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_santaql");
+    let scan = Command::new(binary)
+        .arg(&temp.0)
+        .arg("--scan")
+        .output()
+        .unwrap();
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    assert!(scan.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(scan.stdout).unwrap(),
+        "Booking: Bag<{
+  id: String
+  nights: Integer
+}>
+
+`Room rates`: Bag<{
+  address: {
+    city: String
+  }
+  `room.groups`: List<List<{
+    nightly: Decimal
+  }>>
+}>
+"
+    );
+
+    for (args, message) in [
+        (&["--scan", "-q", "Booking"][..], "no query"),
+        (&["--scan", "--plan"][..], "choose exactly one output mode"),
+    ] {
+        let invalid = Command::new(binary)
+            .arg(&temp.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(message));
+    }
+}
+
+#[test]
+fn cli_two_paths_print_only_json_unless_plan_is_requested() {
+    use std::process::Command;
+    let binary = env!("CARGO_BIN_EXE_santaql");
+    let query = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/order.santaql");
+    let output = Command::new(binary)
+        .arg(examples())
+        .arg(&query)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        bag(rows),
+        bag(serde_json::from_str(include_str!("fixtures/order-result.json")).unwrap())
+    );
+    let plan = Command::new(binary)
+        .arg(examples())
+        .arg("--plan")
+        .arg(&query)
+        .output()
+        .unwrap();
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    assert!(String::from_utf8_lossy(&plan.stdout).starts_with("Project %0\n"));
+    let version = Command::new(binary).arg("--version").output().unwrap();
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        "santaql 0.0.1"
+    );
+}
+
+#[test]
+fn cli_positional_data_directory_accepts_a_multiline_inline_document() {
+    use std::process::Command;
+    let run = |query| {
+        Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(examples())
+            .args(["-q", query])
+            .output()
+            .unwrap()
+    };
+    let inline = run(
+        "Product | filter active as Active Active { sku, stock } | order by stock desc | limit 1",
+    );
+    let multiline = run(
+        "Product | filter active as Active\nActive { sku, stock }\n| order by stock desc\n| limit 1",
+    );
+    assert!(
+        inline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inline.stderr)
+    );
+    assert!(
+        multiline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multiline.stderr)
+    );
+    assert_eq!(inline.stdout, multiline.stdout);
+    assert!(inline.stderr.is_empty());
+    assert!(multiline.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inline.stdout).unwrap(),
+        json!([{"sku": "A", "stock": 10}]),
+    );
 }
 
 #[test]

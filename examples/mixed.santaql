@@ -1,0 +1,19 @@
+Inventory
+| filter active
+| group by sku { units: sum(units) } as Stock
+
+Orders
+| expand items as item
+| left join Prices [p] on item.sku == p.sku
+| left join Stock [s] on item.sku == s.sku
+| left join Customers [c] on customerId == c.id
+{
+    id,
+    customer: c.profile.name,
+    sku: item.sku,
+    qty: item.qty,
+    shipped: item.shipments.qty,
+    available: s.units,
+    value: item.qty * p.price,
+}
+| order by id, sku, qty

@@ -1,0 +1,6 @@
+sku,warehouse,units,active
+A,East,10,true
+A,West,3,true
+B,East,9,false
+X,West,4,true
+,East,99,true

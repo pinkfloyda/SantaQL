@@ -6,7 +6,14 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 **v0.0.1**
 
-[GitHub Releases](https://github.com/pinkfloyda/SantaQL/releases) is the public download location for versioned CLI packages. A public v0.0.1 download could not be verified. The CLI bundles DuckDB and reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.1 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.1/santaql-0.0.1-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.1). The CLI bundles DuckDB and reads CSV, JSON, JSONL, and Parquet locally.
+
+On Apple Silicon, you can also install the same binary through Homebrew.
+
+```sh
+brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
+brew install pinkfloyda/santaql/santaql
+```
 
 Build from a checkout with a Rust toolchain and a C++ compiler.
 

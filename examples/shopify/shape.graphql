@@ -1,0 +1,69 @@
+# Admin GraphQL 2026-01. Each operation illustrates one page of selected fields.
+# Store the root connection's nodes as the corresponding SantaQL JSON array.
+query Products($after: String) {
+  products(first: 10, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id title
+      variants(first: 5) {
+        nodes { id title sku inventoryItem { id } }
+      }
+    }
+  }
+}
+
+query Locations($after: String) {
+  locations(first: 10, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id name isActive }
+  }
+}
+
+query Inventory($after: String) {
+  inventoryItems(first: 10, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id sku tracked
+      variants(first: 5) { nodes { id } }
+      inventoryLevels(first: 5) {
+        nodes {
+          id
+          item { id }
+          location { id }
+          quantities(names: ["available", "committed", "on_hand", "incoming"]) {
+            name quantity
+          }
+        }
+      }
+    }
+  }
+}
+
+query Orders($after: String) {
+  orders(first: 1, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      id name createdAt cancelledAt
+      lineItems(first: 5) {
+        nodes { id sku quantity currentQuantity unfulfilledQuantity variant { id } }
+      }
+      fulfillmentOrders(first: 5) {
+        nodes {
+          id status order { id }
+          assignedLocation { location { id } }
+          lineItems(first: 5) {
+            nodes { id inventoryItemId totalQuantity remainingQuantity lineItem { id } }
+          }
+          fulfillments(first: 5) { nodes { id } }
+        }
+      }
+      fulfillments {
+        id status order { id } location { id }
+        fulfillmentOrders(first: 5) { nodes { id } }
+        fulfillmentLineItems(first: 5) {
+          nodes { id quantity lineItem { id } }
+        }
+      }
+    }
+  }
+}

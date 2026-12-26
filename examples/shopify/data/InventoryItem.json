@@ -1,0 +1,282 @@
+[
+  {
+    "id": "gid://shopify/InventoryItem/101",
+    "sku": "PACK-BLK",
+    "tracked": true,
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/1"
+        }
+      ]
+    },
+    "inventoryLevels": {
+      "nodes": [
+        {
+          "id": "gid://shopify/InventoryLevel/501?inventory_item_id=101",
+          "item": {
+            "id": "gid://shopify/InventoryItem/101"
+          },
+          "location": {
+            "id": "gid://shopify/Location/1"
+          },
+          "quantities": [
+            {
+              "name": "available",
+              "quantity": 0
+            },
+            {
+              "name": "committed",
+              "quantity": 4
+            },
+            {
+              "name": "on_hand",
+              "quantity": 4
+            },
+            {
+              "name": "incoming",
+              "quantity": 6
+            }
+          ]
+        },
+        {
+          "id": "gid://shopify/InventoryLevel/502?inventory_item_id=101",
+          "item": {
+            "id": "gid://shopify/InventoryItem/101"
+          },
+          "location": {
+            "id": "gid://shopify/Location/2"
+          },
+          "quantities": [
+            {
+              "name": "incoming",
+              "quantity": 0
+            },
+            {
+              "name": "on_hand",
+              "quantity": 12
+            },
+            {
+              "name": "committed",
+              "quantity": 0
+            },
+            {
+              "name": "available",
+              "quantity": 12
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "gid://shopify/InventoryItem/102",
+    "sku": "PACK-SND",
+    "tracked": true,
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/2"
+        }
+      ]
+    },
+    "inventoryLevels": {
+      "nodes": [
+        {
+          "id": "gid://shopify/InventoryLevel/501?inventory_item_id=102",
+          "item": {
+            "id": "gid://shopify/InventoryItem/102"
+          },
+          "location": {
+            "id": "gid://shopify/Location/1"
+          },
+          "quantities": [
+            {
+              "name": "available",
+              "quantity": 2
+            },
+            {
+              "name": "committed",
+              "quantity": 2
+            },
+            {
+              "name": "on_hand",
+              "quantity": 4
+            },
+            {
+              "name": "incoming",
+              "quantity": 0
+            }
+          ]
+        },
+        {
+          "id": "gid://shopify/InventoryLevel/502?inventory_item_id=102",
+          "item": {
+            "id": "gid://shopify/InventoryItem/102"
+          },
+          "location": {
+            "id": "gid://shopify/Location/2"
+          },
+          "quantities": [
+            {
+              "name": "incoming",
+              "quantity": 3
+            },
+            {
+              "name": "on_hand",
+              "quantity": 0
+            },
+            {
+              "name": "committed",
+              "quantity": 0
+            },
+            {
+              "name": "available",
+              "quantity": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "gid://shopify/InventoryItem/103",
+    "sku": null,
+    "tracked": true,
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/3"
+        }
+      ]
+    },
+    "inventoryLevels": {
+      "nodes": [
+        {
+          "id": "gid://shopify/InventoryLevel/501?inventory_item_id=103",
+          "item": {
+            "id": "gid://shopify/InventoryItem/103"
+          },
+          "location": {
+            "id": "gid://shopify/Location/1"
+          },
+          "quantities": [
+            {
+              "name": "available",
+              "quantity": 10
+            },
+            {
+              "name": "committed",
+              "quantity": 0
+            },
+            {
+              "name": "on_hand",
+              "quantity": 10
+            },
+            {
+              "name": "incoming",
+              "quantity": 0
+            }
+          ]
+        },
+        {
+          "id": "gid://shopify/InventoryLevel/502?inventory_item_id=103",
+          "item": {
+            "id": "gid://shopify/InventoryItem/103"
+          },
+          "location": {
+            "id": "gid://shopify/Location/2"
+          },
+          "quantities": [
+            {
+              "name": "incoming",
+              "quantity": 0
+            },
+            {
+              "name": "on_hand",
+              "quantity": 6
+            },
+            {
+              "name": "committed",
+              "quantity": 3
+            },
+            {
+              "name": "available",
+              "quantity": 3
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "gid://shopify/InventoryItem/104",
+    "sku": "CUP-BLU",
+    "tracked": true,
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/4"
+        }
+      ]
+    },
+    "inventoryLevels": {
+      "nodes": [
+        {
+          "id": "gid://shopify/InventoryLevel/501?inventory_item_id=104",
+          "item": {
+            "id": "gid://shopify/InventoryItem/104"
+          },
+          "location": {
+            "id": "gid://shopify/Location/1"
+          },
+          "quantities": [
+            {
+              "name": "available",
+              "quantity": 5
+            },
+            {
+              "name": "committed",
+              "quantity": 0
+            },
+            {
+              "name": "on_hand",
+              "quantity": 5
+            },
+            {
+              "name": "incoming",
+              "quantity": 0
+            }
+          ]
+        },
+        {
+          "id": "gid://shopify/InventoryLevel/502?inventory_item_id=104",
+          "item": {
+            "id": "gid://shopify/InventoryItem/104"
+          },
+          "location": {
+            "id": "gid://shopify/Location/2"
+          },
+          "quantities": [
+            {
+              "name": "incoming",
+              "quantity": 0
+            },
+            {
+              "name": "on_hand",
+              "quantity": 5
+            },
+            {
+              "name": "committed",
+              "quantity": 0
+            },
+            {
+              "name": "available",
+              "quantity": 5
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,50 @@
+[
+  {
+    "id": "gid://shopify/Product/1",
+    "title": "Trail Pack",
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/1",
+          "title": "Black",
+          "sku": "PACK-BLK",
+          "inventoryItem": {
+            "id": "gid://shopify/InventoryItem/101"
+          }
+        },
+        {
+          "id": "gid://shopify/ProductVariant/2",
+          "title": "Sand",
+          "sku": "PACK-SND",
+          "inventoryItem": {
+            "id": "gid://shopify/InventoryItem/102"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "gid://shopify/Product/2",
+    "title": "Camp Cup",
+    "variants": {
+      "nodes": [
+        {
+          "id": "gid://shopify/ProductVariant/3",
+          "title": "Steel",
+          "sku": null,
+          "inventoryItem": {
+            "id": "gid://shopify/InventoryItem/103"
+          }
+        },
+        {
+          "id": "gid://shopify/ProductVariant/4",
+          "title": "Blue",
+          "sku": "CUP-BLU",
+          "inventoryItem": {
+            "id": "gid://shopify/InventoryItem/104"
+          }
+        }
+      ]
+    }
+  }
+]

@@ -1,0 +1,45 @@
+Order
+| filter name == "#1014"
+as Selected
+
+Selected
+| expand fulfillments as shipment
+| filter shipment.status == "SUCCESS"
+| expand shipment.fulfillmentLineItems.nodes as f
+| join Location [l] on shipment.location.id == l.id
+{ orderId: id, lineId: f.lineItem.id, parcel: shipment.id, location: l.name, units: f.quantity }
+as Shipments
+
+Selected
+| expand fulfillmentOrders.nodes as fo
+| expand fo.lineItems.nodes as f
+| join Location [l] on fo.assignedLocation.location.id == l.id
+{ orderId: id, lineId: f.lineItem.id, location: l.name, units: f.totalQuantity, openUnits: f.remainingQuantity }
+as Work
+
+Product
+| expand variants.nodes as v
+{ product: title, variant: v.title, variantId: v.id } as Catalog
+
+Selected
+| expand lineItems.nodes as item
+| left join Catalog [p] on item.variant.id == p.variantId
+{ orderId: id, orderName: name, lineId: item.id, product: p.product, variant: p.variant, ordered: item.quantity }
+as Lines
+
+Lines [line] {
+    orderName, product, variant, ordered,
+    assignments: collect(
+        Work
+        | filter orderId == line.orderId and lineId == line.lineId
+        { location, units, openUnits }
+        | order by location
+    ),
+    shipments: collect(
+        Shipments
+        | filter orderId == line.orderId and lineId == line.lineId
+        { parcel, location, units }
+        | order by parcel
+    ),
+}
+| order by product, variant

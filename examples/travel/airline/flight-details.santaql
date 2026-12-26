@@ -1,0 +1,12 @@
+Booking
+| filter ref == "1FMC7Z"
+{
+    ref,
+    tickets {
+        outbound,
+        legs [leg] {
+            cabin,
+            route: collect(Flight | filter id == leg.flightId { route })[0].route,
+        },
+    },
+}

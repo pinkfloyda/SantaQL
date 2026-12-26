@@ -1,0 +1,4 @@
+Booking
+| expand tickets as t
+| group by length(t.legs) legs { tickets: count() }
+| order by legs

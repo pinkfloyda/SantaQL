@@ -1,0 +1,7 @@
+Booking
+| filter ref == "1FMC7Z"
+{
+    ref,
+    byTicket: tickets.legs.flightId,
+    legs: length(flatten(tickets.legs)),
+}

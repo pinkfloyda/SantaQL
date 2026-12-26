@@ -1,0 +1,32 @@
+Order
+| filter cancelledAt is null and createdAt >= "2026-12-01T00:00:00Z" and createdAt < "2026-12-15T00:00:00Z"
+| expand fulfillmentOrders.nodes as fo
+| filter fo.status != "CANCELLED"
+| expand fo.lineItems.nodes as line
+| group by fo.assignedLocation.location.id locationId, line.inventoryItemId itemId {
+    demand14: sum(line.totalQuantity),
+    openUnits: sum(line.remainingQuantity),
+} as Demand
+
+Product
+| expand variants.nodes as v
+{ product: title, variant: v.title, sku: v.sku, itemId: v.inventoryItem.id } as Catalog
+
+InventoryItem
+| filter tracked
+| expand inventoryLevels.nodes as level
+| expand level.quantities as q
+| filter q.name == "available"
+| join Demand [d] on d.itemId == id and d.locationId == level.location.id
+| join Location [l] on l.id == level.location.id and l.isActive
+| join Catalog [p] on p.itemId == id
+{
+    location: l.name, product: p.product, variant: p.variant, sku: p.sku,
+    demand14: d.demand14, openUnits: d.openUnits, available: q.quantity,
+    forecast7: (d.demand14 + 1) // 2,
+}
+{
+    location, product, variant, sku, demand14, openUnits, available, forecast7,
+    balance7: available - forecast7,
+}
+| order by balance7, location, variant

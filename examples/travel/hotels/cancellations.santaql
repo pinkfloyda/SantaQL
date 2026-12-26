@@ -1,0 +1,12 @@
+Hotels
+| group by hotel {
+    bookings: count(),
+    canceled: sum(is_canceled),
+}
+{
+    hotel,
+    bookings,
+    canceled,
+    cancelPct: canceled * 100 / bookings,
+}
+| order by cancelPct desc

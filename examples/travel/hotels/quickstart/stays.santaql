@@ -1,0 +1,13 @@
+Hotel [h] {
+    name,
+    rooms [r] {
+        kind,
+        stays: collect(
+            Booking
+            | filter hotelId == h.id and kind == r.kind and confirmed
+            { id, nights, cost: nights * r.nightly }
+            | order by id
+        ),
+    },
+}
+| order by name

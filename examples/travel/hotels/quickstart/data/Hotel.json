@@ -1,0 +1,17 @@
+[
+  {
+    "id": "H1",
+    "name": "Harbor Hotel",
+    "address": {"city": "Boston"},
+    "rooms": [
+      {"kind": "queen", "nightly": 120, "amenities": ["wifi", "desk"]},
+      {"kind": "suite", "nightly": 200, "amenities": ["wifi", "kitchen"]}
+    ]
+  },
+  {
+    "id": "H2",
+    "name": "Park Hotel",
+    "address": {"city": "Boston"},
+    "rooms": []
+  }
+]

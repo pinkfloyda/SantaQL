@@ -1,0 +1,9 @@
+Booking
+| expand tickets as t
+| expand t.legs as leg
+| join Flight [f] on f.id == leg.flightId
+| group by leg.cabin {
+    segments: count(),
+    fareCents: sum(leg.fareCents),
+}
+| order by segments desc, cabin

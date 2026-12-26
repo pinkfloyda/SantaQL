@@ -1,0 +1,4 @@
+id,hotelId,kind,nights,confirmed
+B1,H1,queen,2,true
+B2,H1,suite,1,false
+B3,H1,queen,3,true

@@ -1,0 +1,22 @@
+Product
+| expand variants.nodes as v
+{ product: title, variant: v.title, sku: v.sku, itemId: v.inventoryItem.id } as Catalog
+
+InventoryItem
+| filter tracked
+| expand inventoryLevels.nodes as level
+| expand level.quantities as q
+{ levelId: level.id, itemId: id, locationId: level.location.id,
+  state: q.name, units: q.quantity } as States
+
+States
+| filter state == "available" and units <= 0
+| join States [c] on levelId == c.levelId and c.state == "committed"
+| join States [i] on levelId == i.levelId and i.state == "incoming"
+| join Catalog [p] on itemId == p.itemId
+| join Location [l] on locationId == l.id and l.isActive
+{
+    location: l.name, product: p.product, variant: p.variant, sku: p.sku,
+    available: units, committed: c.units, incoming: i.units,
+}
+| order by location, sku

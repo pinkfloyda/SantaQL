@@ -1,0 +1,46 @@
+Trips
+| expand calls as c
+| filter c.stop == "hub"
+{ day, slot, route, arrival: c.actual, departure: c.departure } as Hub
+
+Walks
+| expand paths as path
+{ inbound, outbound: path.outbound, minutes: path.minutes } as Paths
+
+Transfers
+| join Paths [p] on inbound == p.inbound and outbound == p.outbound
+| join Hub [a] on day == a.day and slot == a.slot and inbound == a.route
+| join Hub [b] on day == b.day and slot == b.slot and outbound == b.route
+{ day, slot, inbound, outbound, riders, ready: a.arrival + p.minutes, target: b.departure }
+as Planned
+
+Planned
+| group by inbound, outbound { attempted: sum(riders) } as Demand
+
+Planned
+| filter ready > target
+| left join Hub [n] on day == n.day and outbound == n.route and n.slot > slot and n.departure >= ready
+| group by day, slot, inbound, outbound, riders, ready, target { nextTrain: min(n.departure) }
+as Misses
+
+Misses
+| filter ready <= target + 2
+| group by inbound, outbound { withinTwo: sum(riders) } as NearMisses
+
+Misses
+| group by inbound, outbound {
+    missed: sum(riders),
+    waitMinutes: sum((nextTrain - ready) * riders),
+    groups: count(),
+    rebooked: count(nextTrain),
+}
+| join Demand [d] on inbound == d.inbound and outbound == d.outbound
+| left join NearMisses [m] on inbound == m.inbound and outbound == m.outbound
+| join Lines [a] on inbound == a.route
+| join Lines [b] on outbound == b.route
+{
+    fromLine: a.name, toLine: b.name,
+    attempted: d.attempted, missed, withinTwo: m.withinTwo,
+    waitMinutes, unservedGroups: groups - rebooked,
+}
+| order by waitMinutes desc, fromLine, toLine

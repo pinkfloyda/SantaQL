@@ -1,0 +1,22 @@
+Trips
+| expand calls as c
+| filter c.stop == "hub"
+| join Lines [l] on route == l.route
+| group by day, c.planned // 60 hour, l.name line {
+    minutes: sum((c.actual - c.planned) * c.riders),
+} as Hourly
+
+Hourly
+| join Hourly [prev] on day == prev.day + 7 and hour == prev.hour and line == prev.line
+{ day, hour, line, minutes, baseline: prev.minutes, change: minutes - prev.minutes }
+as Changes
+
+Changes [c]
+| group by day, hour {
+    current: sum(minutes),
+    previous: sum(baseline),
+    extra: sum(change),
+    byLine: collect({ line: c.line, extra: c.change }),
+}
+| order by extra desc, day, hour
+| limit 3

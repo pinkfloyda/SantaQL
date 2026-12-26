@@ -1,0 +1,10 @@
+Flights
+| filter arr_delay is not null
+| group by origin, dest {
+    observed: count(),
+    meanDelay: avg(arr_delay),
+    worst: max(arr_delay),
+}
+| filter observed >= 1000
+| order by meanDelay desc, origin, dest
+| limit 5

@@ -1,0 +1,33 @@
+Order
+| filter cancelledAt is null and createdAt >= "2026-12-01T00:00:00Z" and createdAt < "2026-12-15T00:00:00Z"
+as Sales
+
+Sales
+| expand fulfillmentOrders.nodes as fo
+| filter fo.status != "CANCELLED"
+| expand fo.lineItems.nodes as f
+| group by id orderId, f.lineItem.id lineId {
+    allocations: count(), allocated: sum(f.totalQuantity), remaining: sum(f.remainingQuantity),
+} as Assigned
+
+Sales
+| expand fulfillments as shipment
+| filter shipment.status == "SUCCESS"
+| expand shipment.fulfillmentLineItems.nodes as s
+| group by id orderId, s.lineItem.id lineId {
+    parcels: count(), shipped: sum(s.quantity),
+} as Shipped
+
+Sales
+| expand lineItems.nodes as line
+| left join Assigned [a] on id == a.orderId and line.id == a.lineId
+| left join Shipped [s] on id == s.orderId and line.id == s.lineId
+{
+    orderName: name, lineId: line.id, variantId: line.variant.id, sku: line.sku,
+    ordered: line.currentQuantity, allocations: a.allocations, allocated: a.allocated,
+    parcels: s.parcels, shipped: s.shipped, remaining: a.remaining,
+    balanced: a.allocated == line.currentQuantity and a.remaining == line.unfulfilledQuantity
+        and ((s is null and line.currentQuantity == a.remaining)
+             or (s is not null and s.shipped + a.remaining == line.currentQuantity)),
+}
+| order by orderName, lineId

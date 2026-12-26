@@ -1,0 +1,4 @@
+{"inbound":0,"paths":[{"outbound":1,"minutes":3},{"outbound":2,"minutes":5}]}
+{"inbound":1,"paths":[{"outbound":2,"minutes":4},{"outbound":3,"minutes":3}]}
+{"inbound":2,"paths":[{"outbound":3,"minutes":4},{"outbound":0,"minutes":2}]}
+{"inbound":3,"paths":[{"outbound":0,"minutes":5},{"outbound":1,"minutes":3}]}

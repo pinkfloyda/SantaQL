@@ -1,0 +1,12 @@
+[
+  {
+    "id": "gid://shopify/Location/1",
+    "name": "Chicago",
+    "isActive": true
+  },
+  {
+    "id": "gid://shopify/Location/2",
+    "name": "Reno",
+    "isActive": true
+  }
+]

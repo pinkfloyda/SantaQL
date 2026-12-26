@@ -1,0 +1,10 @@
+Booking
+| expand tickets as t
+| expand t.legs as leg
+| group by ref, totalCents { fares: sum(leg.fareCents) }
+{ ref, difference: totalCents - fares }
+| stats {
+    bookings: count(),
+    low: min(difference),
+    high: max(difference),
+}

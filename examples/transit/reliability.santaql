@@ -1,0 +1,31 @@
+Trips
+| expand calls as c
+| filter c.stop == "end"
+{ route, delay: c.actual - c.planned, riders: c.riders } as Arrivals
+
+Arrivals
+| group by route {
+    scheduled: count(),
+    observed: count(delay),
+    riderMinutes: sum(delay * riders),
+    worst: max(delay),
+} as Totals
+
+Arrivals
+| filter delay >= 5
+| group by route { late: count() } as Late
+
+Totals
+| join Lines [l] on route == l.route
+| left join Late [t] on route == t.route
+{
+    line: l.name,
+    scheduled,
+    observed,
+    missing: scheduled - observed,
+    late: t.late,
+    onTimePct: (observed - t.late) * 100 / observed,
+    riderMinutes,
+    worst,
+}
+| order by riderMinutes desc

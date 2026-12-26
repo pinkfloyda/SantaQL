@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="SantaQL is a read-only query language for tables and nested data. Query CSV, JSON, and Parquet locally with one CLI.">
+<title>SantaQL · Query tables and nested data</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: #f8faf6; --ink: #142920; --muted: #465b4e; --line: #d1dbd0;
+    --accent: #175e43; --action-ink: #fff; --panel: #edf3eb;
+    --code: #11271e; --code-ink: #edf7ef; --syntax: #a6e4bc;
+    font: 16px/1.55 system-ui, -apple-system, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #111c17; --ink: #eff6ee; --muted: #c1cfc3; --line: #3e5447;
+      --accent: #a0dfb3; --action-ink: #11271e; --panel: #1b2e24;
+      --code: #091711; --code-ink: #edf7ef; --syntax: #a6e4bc;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); }
+  a { color: var(--accent); text-underline-offset: .17em; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  header { border-bottom: 1px solid var(--line); }
+  .frame { width: min(70rem, calc(100% - 3rem)); margin-inline: auto; }
+  header .frame { padding-block: .95rem; display: flex; justify-content: space-between; gap: 1.25rem; }
+  .brand { font-weight: 800; letter-spacing: -.03em; color: var(--ink); text-decoration: none; }
+  nav { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; }
+  nav a { color: var(--ink); text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: center;
+          gap: clamp(1.6rem, 5vw, 4rem); padding-block: clamp(2.5rem, 8vw, 6rem); }
+  h1, h2 { line-height: 1.08; letter-spacing: -.045em; margin: 0; }
+  h1 { font-size: clamp(2.6rem, 6.4vw, 4.7rem); }
+  h2 { font-size: clamp(1.65rem, 3vw, 2.2rem); }
+  h3 { margin: 0 0 .5rem; }
+  p { margin: .65rem 0 1rem; }
+  .lead { color: var(--muted); font-size: clamp(1.06rem, 2vw, 1.22rem); max-width: 39ch; }
+  .actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: 1.5rem; }
+  .button { display: inline-block; padding: .65rem 1rem; border: 1px solid var(--line); border-radius: .45rem;
+            text-decoration: none; font-weight: 650; }
+  .primary { color: var(--action-ink); border-color: var(--accent); background: var(--accent); }
+  .panel { padding: 1.15rem; min-width: 0; border: 1px solid var(--line); border-radius: .65rem; background: var(--panel); }
+  .panel p:last-child { margin-bottom: 0; }
+  figure { margin: 0; min-width: 0; }
+  figcaption { margin-top: .7rem; font-size: .92rem; color: var(--muted); }
+  pre, code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+  pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; background: var(--code);
+        color: var(--code-ink); font-size: .87rem; line-height: 1.52; }
+  .keyword { color: var(--syntax); }
+  .examples, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
+  .grid p { color: var(--muted); }
+  .install pre { margin-top: 1rem; }
+  footer { border-top: 1px solid var(--line); padding-block: 1.45rem; color: var(--muted); font-size: .95rem; }
+  @media (max-width: 49rem) { .hero { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 34rem) {
+    .frame { width: calc(100% - 2rem); }
+    header .frame { flex-wrap: wrap; }
+    .grid { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="frame">
+    <a class="brand" href="./">SantaQL</a>
+    <nav aria-label="Main navigation">
+      <a href="reference.html">Language reference</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/pinkfloyda/SantaQL">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="frame">
+  <section class="hero" aria-labelledby="intro">
+    <div>
+      <h1 id="intro">Query tables and nested data.</h1>
+      <p class="lead">Follow fields through Lists, combine CSV with nested JSON, and summarize rows in readable pipelines. SantaQL runs locally with embedded DuckDB.</p>
+      <div class="actions">
+        <a class="button primary" href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.1/santaql-0.0.1-macos-arm64.tar.gz">Download for Apple Silicon</a>
+        <a class="button" href="reference.html">Read the reference</a>
+      </div>
+    </div>
+    <figure class="panel">
+      <pre><code>Hotel [h] {
+    name,
+    rooms [r] {
+        kind,
+        stays: <span class="keyword">collect</span>(
+            Booking
+            | <span class="keyword">filter</span> hotelId == h.id and kind == r.kind
+                and confirmed
+            { id, nights, cost: nights * r.nightly }
+            | <span class="keyword">order by</span> id
+        ),
+    },
+}
+| <span class="keyword">order by</span> name</code></pre>
+      <figcaption>Match CSV bookings to rooms in JSON. Keep each confirmed stay inside its room and calculate its cost.</figcaption>
+    </figure>
+  </section>
+
+  <section class="examples" aria-labelledby="examples">
+    <h2 id="examples">Read nested values or work with rows</h2>
+    <div class="grid">
+      <article class="panel">
+        <h3>Keep List structure</h3>
+        <pre><code>Hotel { name, amenities: rooms.amenities }</code></pre>
+        <p>Get one row per hotel, with an amenity List for each room.</p>
+        <a href="reference.html#projection">Projection and field access</a>
+      </article>
+      <article class="panel">
+        <h3>Summarize bookings</h3>
+        <pre><code>Booking
+| group by kind { nights: sum(nights) }</code></pre>
+        <p>Get one row per room category, with total booked nights.</p>
+        <a href="reference.html#statistics">Groups and statistics</a>
+      </article>
+    </div>
+  </section>
+
+  <section class="install" id="install" aria-labelledby="install-heading">
+    <h2 id="install-heading">Install SantaQL v0.0.1</h2>
+    <p>The prebuilt CLI is available for macOS on Apple Silicon. Cargo can build the CLI from source on a compatible Rust and C++ toolchain.</p>
+    <pre><code>brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
+brew install pinkfloyda/santaql/santaql</code></pre>
+    <p><a href="https://github.com/pinkfloyda/SantaQL#get-the-cli">Direct downloads and Cargo installation</a> · <a href="reference.html#start">Sample data and exercises</a></p>
+  </section>
+</main>
+<footer class="frame">
+  <a href="https://github.com/pinkfloyda/SantaQL">Source on GitHub</a> · <a href="https://crates.io/crates/santaql">crates.io</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/LICENSE">MIT license</a>
+</footer>
+</body>
+</html>

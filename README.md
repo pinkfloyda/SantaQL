@@ -8,12 +8,42 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 Download the [v0.0.1 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.1/santaql-0.0.1-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.1). The CLI bundles DuckDB and reads CSV, JSON, JSONL, and Parquet locally.
 
+### Direct install with curl
+
+On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, and installs `santaql` in `~/.local/bin`.
+
+```sh
+(
+  set -eu
+  version=0.0.1
+  package="santaql-${version}-macos-arm64"
+  release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
+  install_dir="${SANTAQL_INSTALL_DIR:-$HOME/.local/bin}"
+  download_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$download_dir"' EXIT
+  cd "$download_dir"
+  curl -fSLO "$release/$package.tar.gz"
+  curl -fSLO "$release/SHA256SUMS"
+  shasum -a 256 -c SHA256SUMS
+  tar -xzf "$package.tar.gz"
+  mkdir -p "$install_dir"
+  install -m 755 "$package/santaql" "$install_dir/santaql"
+  "$install_dir/santaql" --version
+)
+```
+
+Add `~/.local/bin` to your `PATH` to run `santaql` by name. To install elsewhere, set `SANTAQL_INSTALL_DIR` to an absolute path before running the commands.
+
+### Homebrew
+
 On Apple Silicon, you can also install the same binary through Homebrew.
 
 ```sh
 brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
 brew install pinkfloyda/santaql/santaql
 ```
+
+### Cargo
 
 With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
 

@@ -1,0 +1,127 @@
+name: Linux release binaries
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/linux-release.yml
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+        default: v0.0.2
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    env:
+      RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v0.0.2' }}
+      RUST_VERSION: '1.101.0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Build from the release tag
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo "+$RUST_VERSION" build --locked --release
+
+      - name: Package the binary and samples
+        id: package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          test "$(target/release/santaql --version)" = "santaql $version"
+          package="santaql-${version}-linux-${ARCH}"
+          root="dist/staging/$package"
+
+          mkdir -p "$root/examples/travel/hotels" "$root/examples/travel/nycflights"
+          install -m 755 target/release/santaql "dist/$package"
+          install -m 755 "dist/$package" "$root/santaql"
+          cp LICENSE "$root/"
+          cp -R examples/travel/hotels/quickstart "$root/examples/travel/hotels/"
+          cp -R examples/travel/nycflights/data "$root/examples/travel/nycflights/"
+          cp examples/travel/nycflights/route-delays.santaql "$root/examples/travel/nycflights/"
+
+          tar -czf "dist/$package.tar.gz" -C dist/staging "$package"
+          (cd dist && sha256sum "$package" > "$package.sha256")
+          (cd dist && sha256sum "$package.tar.gz" > "$package.tar.gz.sha256")
+          echo "name=$package" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test the archive on Ubuntu 22.04 without network access
+        env:
+          PACKAGE: ${{ steps.package.outputs.name }}
+        run: |
+          (cd dist && sha256sum -c "$PACKAGE.sha256" && sha256sum -c "$PACKAGE.tar.gz.sha256")
+          smoke="$(mktemp -d)"
+          tar -xzf "dist/$PACKAGE.tar.gz" -C "$smoke"
+          cmp "dist/$PACKAGE" "$smoke/$PACKAGE/santaql"
+          example=examples/travel/hotels/quickstart
+
+          docker run --rm --network none \
+            -v "$smoke/$PACKAGE:/sample:ro" -w /sample ubuntu:22.04 \
+            ./santaql --version | grep -Fx "santaql ${RELEASE_TAG#v}"
+
+          docker run --rm --network none \
+            -v "$smoke/$PACKAGE:/sample:ro" -w /sample ubuntu:22.04 \
+            ./santaql "$example/data" "$example/stays.santaql" > "$smoke/hotel.json"
+
+          docker run --rm --network none \
+            -v "$smoke/$PACKAGE:/sample:ro" -v "$PWD/examples:/examples:ro" -w /sample ubuntu:22.04 \
+            ./santaql /examples/mixed /examples/mixed.santaql > "$smoke/mixed.json"
+
+          python3 - "$smoke" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          smoke = Path(sys.argv[1])
+          hotels = json.loads((smoke / "hotel.json").read_text())
+          assert hotels == [
+              {
+                  "name": "Harbor Hotel",
+                  "rooms": [
+                      {"kind": "queen", "stays": [
+                          {"id": "B1", "nights": 2, "cost": 240},
+                          {"id": "B3", "nights": 3, "cost": 360},
+                      ]},
+                      {"kind": "suite", "stays": []},
+                  ],
+              },
+              {"name": "Park Hotel", "rooms": []},
+          ]
+          mixed = json.loads((smoke / "mixed.json").read_text())
+          assert len(mixed) == 6, mixed
+          assert next(row for row in mixed if row["sku"] == "A" and row["id"] == "O1")["value"] == 25
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            dist/${{ steps.package.outputs.name }}
+            dist/${{ steps.package.outputs.name }}.sha256
+            dist/${{ steps.package.outputs.name }}.tar.gz
+            dist/${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0

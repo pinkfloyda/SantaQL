@@ -16,6 +16,8 @@ use super::{
 
 const QUERY_BUTTON: &str = "[ Query ]";
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
+const BRAND_GREEN: Color = Color::Rgb(160, 223, 179);
+const BRAND_BACKGROUND: Color = Color::Rgb(17, 28, 23);
 
 #[derive(Clone, Copy)]
 pub(super) enum TabAction {
@@ -264,10 +266,12 @@ impl View {
                 WORDMARK.to_owned(),
             )
         };
-        frame.render_widget(
-            Paragraph::new(text).style(self.style(Color::Red).bold()),
-            label_area,
-        );
+        let brand = if self.color {
+            Style::new().fg(BRAND_GREEN).bg(BRAND_BACKGROUND).bold()
+        } else {
+            Style::new().bold()
+        };
+        frame.render_widget(Paragraph::new(text).style(brand), label_area);
         if label_area.width >= 30 {
             frame.render_widget(
                 Paragraph::new(app.table_count()).right_aligned(),
@@ -282,7 +286,7 @@ impl View {
         let query_style = if app.editing() && app.active() {
             Style::new().dim()
         } else {
-            self.style(Color::Green).bold().reversed()
+            brand.reversed()
         };
         frame.render_widget(
             Paragraph::new(QUERY_BUTTON).style(query_style),
@@ -468,7 +472,7 @@ impl View {
             Output::Help => ("Help", Color::Blue),
             Output::History(_) => ("History", Color::Blue),
             Output::Results => ("Results", Color::Green),
-            Output::Error(_) => ("Error", Color::Red),
+            Output::Error(_) => ("Error", Color::Yellow),
         };
         let title = if matches!(panel.output, Output::Results) && panel.last_results.is_some() {
             format!(" {label} · {} ", panel.last_run)
@@ -517,9 +521,11 @@ impl View {
                     let mut lines = Vec::new();
                     if offset < error.len() {
                         lines.extend(
-                            error.remaining(offset).lines().take(limit).map(|line| {
-                                Line::styled(display_text(line), self.style(Color::Red))
-                            }),
+                            error
+                                .remaining(offset)
+                                .lines()
+                                .take(limit)
+                                .map(|line| Line::from(display_text(line))),
                         );
                     }
                     if let Some(previous) = &panel.last_results {

@@ -34,6 +34,30 @@ On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, 
 
 Add `~/.local/bin` to your `PATH` to run `santaql` by name. To install elsewhere, set `SANTAQL_INSTALL_DIR` to an absolute path before running the commands.
 
+### Direct Linux download with wget
+
+The v0.0.2 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Download the standalone executable and check its SHA-256 checksum before running it.
+
+```sh
+(
+  set -eu
+  case "$(uname -m)" in
+    x86_64) arch=x86_64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "SantaQL v0.0.2 has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
+  esac
+  binary="santaql-0.0.2-linux-$arch"
+  release="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2"
+  wget -O "$binary" "$release/$binary"
+  wget -O "$binary.sha256" "$release/$binary.sha256"
+  sha256sum -c "$binary.sha256"
+  chmod +x "$binary"
+  "./$binary" --version
+)
+```
+
+Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2) also include the hotel and NYC flights samples.
+
 ### Homebrew
 
 On Apple Silicon, you can also install the same binary through Homebrew.

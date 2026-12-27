@@ -4,20 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Query CSV, JSON, JSONL, and Parquet locally with SantaQL. Explore your data in an interactive terminal workspace or run queries from the command line.">
-<title>SantaQL · Query tables and nested data</title>
+<title>{SantaQL} v0.0.2 · Query tables and nested data</title>
 <style>
   :root {
     color-scheme: light dark;
     --paper: #f8faf6; --ink: #142920; --muted: #465b4e; --line: #d1dbd0;
     --accent: #175e43; --action-ink: #fff; --panel: #edf3eb;
-    --code: #11271e; --code-ink: #edf7ef; --syntax: #a6e4bc;
+    --code: #11271e; --code-ink: #edf7ef; --syntax: #a6e4bc; --wordmark: #a2263c;
     font: 16px/1.55 system-ui, -apple-system, sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --paper: #111c17; --ink: #eff6ee; --muted: #c1cfc3; --line: #3e5447;
       --accent: #a0dfb3; --action-ink: #11271e; --panel: #1b2e24;
-      --code: #091711; --code-ink: #edf7ef; --syntax: #a6e4bc;
+      --code: #091711; --code-ink: #edf7ef; --syntax: #a6e4bc; --wordmark: #ff8b8e;
     }
   }
   * { box-sizing: border-box; }
@@ -27,7 +27,8 @@
   header { border-bottom: 1px solid var(--line); }
   .frame { width: min(70rem, calc(100% - 3rem)); margin-inline: auto; }
   header .frame { padding-block: .95rem; display: flex; justify-content: space-between; gap: 1.25rem; }
-  .brand { font-weight: 800; letter-spacing: -.03em; color: var(--ink); text-decoration: none; }
+  .brand { font: 700 1rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+           color: var(--wordmark); text-decoration: none; white-space: pre; }
   nav { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; }
   nav a { color: var(--ink); text-decoration: none; }
   nav a:hover { text-decoration: underline; }
@@ -77,7 +78,7 @@
 <body>
 <header>
   <div class="frame">
-    <a class="brand" href="./">SantaQL</a>
+    <a class="brand" href="./" aria-label="SantaQL home">{SantaQL}  v0.0.2</a>
     <nav aria-label="Main navigation">
       <a href="#workspace">Terminal workspace</a>
       <a href="reference.html">Language reference</a>

@@ -86,17 +86,23 @@ impl Areas {
         };
         let button_width = QUERY_BUTTON.len() as u16;
         let inset = u16::from(header_height > 1);
-        let query_button =
-            if header.height > inset && header.width > WORDMARK.len() as u16 + button_width {
-                Rect::new(
-                    header.right() - button_width - inset,
-                    header.y + inset,
-                    button_width,
-                    1,
-                )
+        let query_button = if app.editing() {
+            let title_width = Line::from(" Draft · NORMAL ").width() as u16;
+            if editor.height >= 3 && editor.width >= title_width + button_width + 3 {
+                Rect::new(editor.right() - button_width - 1, editor.y, button_width, 1)
             } else {
                 Rect::ZERO
-            };
+            }
+        } else if header.height > inset && header.width > WORDMARK.len() as u16 + button_width {
+            Rect::new(
+                header.right() - button_width - inset,
+                header.y + inset,
+                button_width,
+                1,
+            )
+        } else {
+            Rect::ZERO
+        };
         Self {
             header,
             tab_bar,
@@ -236,6 +242,15 @@ impl View {
         self.editor(frame, areas.editor, app);
         self.output(frame, areas.output, app);
         self.command(frame, areas.command, app);
+        let query_style = if app.editing() && app.active() {
+            Style::new().dim()
+        } else {
+            self.brand.reversed()
+        };
+        frame.render_widget(
+            Paragraph::new(QUERY_BUTTON).style(query_style),
+            areas.query_button,
+        );
         frame.render_widget(
             Paragraph::new(display_text(&app.status())).style(self.style(Color::Yellow)),
             areas.status,
@@ -251,6 +266,8 @@ impl View {
                 .is_some_and(|tab| tab.editor.completion.is_some())
         {
             "Tab / arrows Select   Enter Accept   Esc Dismiss"
+        } else if app.draft_is_normal() {
+            "F5 Run   F6 Focus   [ ] Tabs   + New tab   F9 Close tab"
         } else {
             "F5 Run   F6 Focus   Ctrl+T New tab   F9 Close tab"
         };
@@ -270,7 +287,7 @@ impl View {
                 format!("     /\\\n    /  \\___o\n   /_______\\\n   {WORDMARK}"),
             )
         } else {
-            let end = if areas.query_button.is_empty() {
+            let end = if app.editing() || areas.query_button.is_empty() {
                 header.right()
             } else {
                 areas.query_button.left() - 1
@@ -292,15 +309,6 @@ impl View {
                 ),
             );
         }
-        let query_style = if app.editing() && app.active() {
-            Style::new().dim()
-        } else {
-            self.brand.reversed()
-        };
-        frame.render_widget(
-            Paragraph::new(QUERY_BUTTON).style(query_style),
-            areas.query_button,
-        );
     }
 
     fn tabs(&self, frame: &mut Frame, areas: &Areas, app: &App) {
@@ -389,8 +397,16 @@ impl View {
             EditorMode::Search => "SEARCH",
         };
         let block = self.block(format!(" Draft · {mode} "), focused);
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
         frame.render_widget(block, area);
+        if inner.height > 1 {
+            frame.render_widget(
+                Paragraph::new("i Insert   Esc Normal mode").style(Style::new().dim()),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+            inner.y += 1;
+            inner.height -= 1;
+        }
         let mut theme = EditorTheme::default()
             .base(Style::default())
             .line_numbers_style(Style::new().dim())

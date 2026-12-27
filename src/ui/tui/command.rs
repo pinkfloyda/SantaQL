@@ -18,12 +18,14 @@ history         Show this session's commands
 help            Show commands and keys
 quit            Exit the workspace
 
-Use quotes around a path with spaces. Click Query to open the draft or run it.
+Use quotes around a path with spaces. Click Query on the welcome screen to open a draft.
+Use Query in the top-right corner of the draft pane to run it.
 F5 runs the draft. F6 switches panes. F7/F8 switch tabs.
 Click [+] or press Ctrl+T for a new tab. Click [x] or press F9 to close a tab.
 Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, and : for commands.
+In Normal mode, [ and ] cycle through tabs and + opens a new tab.
 Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
 Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";

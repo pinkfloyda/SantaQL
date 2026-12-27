@@ -136,7 +136,9 @@ Flights
 The query returns EWR (120,835), JFK (111,279), and LGA (104,662). The hotel examples below show a [join](#join-bookings-to-hotels) and a [summary by room category](#summarize-bookings-by-room-category).
 
 Type `.`, `{`, or `|` for suggestions. Use Tab to cycle and Enter to accept.
-Esc returns to Normal mode after closing any suggestion popup. Press F6 to move between panes and enter `quit` at the command prompt to exit.
+Press `i` to enter Insert mode. Esc returns to Normal mode after closing any suggestion popup. Press F6 to move between panes and enter `quit` at the command prompt to exit.
+
+In a build from the current checkout, **Query** sits in the top-right corner of the draft pane. In Normal mode, press `[` for the previous tab, `]` for the next tab, or `+` to open a new tab.
 
 - Enter `clear` or press Ctrl+L to clear the current output pane.
 - Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.

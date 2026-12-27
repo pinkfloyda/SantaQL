@@ -54,6 +54,15 @@ impl Editor {
         self.refresh(catalog);
     }
 
+    pub fn enter_normal(&mut self) {
+        self.completion = None;
+        self.yank_start = None;
+        self.handler.on_key_event(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut self.state,
+        );
+    }
+
     pub fn text(&self) -> String {
         self.state
             .lines

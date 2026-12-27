@@ -184,6 +184,14 @@ impl App {
         self.tabs.current().is_some()
     }
 
+    pub fn draft_is_normal(&self) -> bool {
+        self.focus == Focus::Editor
+            && self
+                .tabs
+                .current()
+                .is_some_and(|tab| tab.editor.state.mode == edtui::EditorMode::Normal)
+    }
+
     pub fn panel(&self) -> &Panel {
         self.tabs.current().map_or(&self.welcome, |tab| &tab.panel)
     }
@@ -295,6 +303,10 @@ impl App {
 
     fn key(&mut self, key: KeyEvent, areas: &Areas) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let normal_draft = self.draft_is_normal()
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Char('l') if ctrl => self.clear(),
@@ -311,14 +323,17 @@ impl App {
             KeyCode::F(7) => self.tab_action(TabAction::Previous),
             KeyCode::F(8) => self.tab_action(TabAction::Next),
             KeyCode::F(9) => self.close_current(),
-            KeyCode::Char(':')
-                if self.focus == Focus::Editor
-                    && self
-                        .tabs
-                        .current()
-                        .is_some_and(|tab| tab.editor.state.mode == edtui::EditorMode::Normal) =>
-            {
-                self.set_focus(Focus::Command);
+            KeyCode::Char(':') if normal_draft => self.set_focus(Focus::Command),
+            KeyCode::Char('+') if normal_draft => self.tab_action(TabAction::New),
+            KeyCode::Char(bracket @ ('[' | ']')) if normal_draft => {
+                self.tab_action(if bracket == '[' {
+                    TabAction::Previous
+                } else {
+                    TabAction::Next
+                });
+                if let Some(tab) = self.tabs.current_mut() {
+                    tab.editor.enter_normal();
+                }
             }
             _ => match self.focus {
                 Focus::Command if key.code == KeyCode::Enter => {
@@ -582,6 +597,39 @@ mod tests {
             label: "Running query".into(),
             tab_id: Some(tab_id),
         }
+    }
+
+    #[test]
+    fn bracket_and_plus_shortcuts_only_act_in_normal_mode() {
+        let mut app = App::new().unwrap();
+        app.open_editor();
+        let areas = Areas::default();
+        let press = |app: &mut App, code| {
+            app.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), &areas);
+        };
+
+        for ch in ['[', '+', ']'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.tabs.items.len(), 1);
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "[+]");
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.tabs.current().unwrap().id, 2);
+        press(&mut app, KeyCode::F(7));
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::F(8));
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('['));
+        assert!(app.draft_is_normal());
+        assert_eq!(app.tabs.current().unwrap().id, 1);
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "[+]");
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.tabs.current().unwrap().id, 2);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.tabs.current().unwrap().id, 1);
     }
 
     #[test]

@@ -455,6 +455,7 @@ Hotel: Bag&lt;{
 <p>With a build from the current checkout, pass a single data file or directory to load it when the workspace opens. These terminal commands load the sample directory or just <code>Hotel.json</code>.</p>
 <pre><code>./target/release/santaql examples/travel/hotels/quickstart/data
 ./target/release/santaql examples/travel/hotels/quickstart/data/Hotel.json</code></pre>
+<p>In a build from the current checkout, the <strong>Query</strong> button sits in the top-right corner of the draft pane. Press <kbd>i</kbd> to enter Insert mode and <kbd>Esc</kbd> to return to Normal mode after dismissing suggestions. In Normal mode, <kbd>[</kbd> and <kbd>]</kbd> cycle through open tabs, and <kbd>+</kbd> opens a new tab.</p>
 <p>Click <strong>[+]</strong> to open another query tab and <strong>[x]</strong> to close it. Each tab has its own draft and results and shares the catalog. Enter <code>clear</code> or press Ctrl+L to clear the current output. At the command prompt, Up and Down browse the session’s history. Press Tab after <code>load</code> for path completion or after <code>schema</code> for loaded table names.</p>
 <div class="example"><h3>Read every field</h3>
 <p>Enter <code>load examples/travel/hotels/quickstart/data</code> at the prompt, then enter <code>query</code>. In the draft, type <code>Hotel</code> and press F5 to return every row and field, including nested rooms and amenities.</p>

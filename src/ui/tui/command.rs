@@ -19,14 +19,13 @@ help            Show commands and keys
 quit            Exit the workspace
 
 Use quotes around a path with spaces. Click Query on the welcome screen to open a draft.
-Use Query in the top-right corner of the draft pane to run it.
-F5 runs the draft. F6 switches panes. F7/F8 switch tabs.
-Click [+] or press Ctrl+T for a new tab. Click [x] or press F9 to close a tab.
+Click Query or press Ctrl+R to run the draft. Shift+Tab cycles focus.
+Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+C to close it.
 Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, and : for commands.
-Click [x] at the bottom-right of the draft to hide its key hint.
-In Normal mode, [ and ] cycle through tabs and + opens a new tab.
+Click [x] on Draft keys to hide the panel. Click Keys to reopen it.
+In Normal mode, [ and ] cycle through tabs.
 Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
 Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";
@@ -147,19 +146,15 @@ impl Prompt {
         }
     }
 
-    pub fn complete(&mut self, catalog: &Catalog, forward: bool) {
+    pub fn complete(&mut self, catalog: &Catalog) {
         if let Some(completion) = &mut self.completion {
-            completion.step(forward);
+            completion.step(true);
             return;
         }
-        let Some(mut completion) = PromptCompletion::suggest(&self.text(), self.cursor, catalog)
-        else {
+        let Some(completion) = PromptCompletion::suggest(&self.text(), self.cursor, catalog) else {
             return;
         };
         self.finish_browsing();
-        if !forward {
-            completion.step(false);
-        }
         let unique = completion.items.len() == 1;
         self.completion = Some(completion);
         if unique {
@@ -244,9 +239,9 @@ mod tests {
         let catalog = Catalog::from([("Hotel".into(), vec![]), ("Hotel Archive".into(), vec![])]);
         let mut prompt = Prompt::default();
         prompt.paste("schema");
-        prompt.complete(&catalog, true);
+        prompt.complete(&catalog);
         assert_eq!(prompt.text(), "schema");
-        prompt.complete(&catalog, false);
+        prompt.key(KeyCode::Up);
         assert!(prompt.accept_completion());
         assert_eq!(prompt.text(), "schema \"Hotel Archive\"");
         assert!(matches!(
@@ -255,7 +250,7 @@ mod tests {
         ));
 
         prompt.paste("schema hotel a");
-        prompt.complete(&catalog, true);
+        prompt.complete(&catalog);
         assert!(prompt.completion.is_none());
         assert_eq!(prompt.text(), "schema \"Hotel Archive\"");
     }
@@ -268,7 +263,7 @@ mod tests {
         let prefix = format!("load \"{root}/examples/trav");
         prompt.paste(&format!("{prefix}XX/hotels\""));
         prompt.cursor = prefix.chars().count();
-        prompt.complete(&catalog, true);
+        prompt.complete(&catalog);
         assert_eq!(
             prompt.text(),
             format!("load \"{root}/examples/travel/hotels\"")
@@ -279,7 +274,7 @@ mod tests {
         prompt.submit();
         prompt.paste("load ~");
         if std::env::home_dir().is_some() {
-            prompt.complete(&catalog, true);
+            prompt.complete(&catalog);
             assert_eq!(
                 prompt.text(),
                 format!("load ~{}", std::path::MAIN_SEPARATOR)

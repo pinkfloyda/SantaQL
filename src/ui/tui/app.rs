@@ -106,7 +106,7 @@ impl Panel {
             }) => {
                 let noun = if rows == 1 { "row" } else { "rows" };
                 self.last_run = format!("{rows} {noun} · {:.2}s", elapsed.as_secs_f64());
-                self.status = format!("{} · F6 to view", self.last_run);
+                self.status = format!("{} · Shift+Tab to view", self.last_run);
                 self.last_results = Some(json.into());
                 self.show(Output::Results);
             }
@@ -308,23 +308,17 @@ impl App {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('c') if ctrl => self.close_current(),
             KeyCode::Char('l') if ctrl => self.clear(),
+            KeyCode::Char('r') if ctrl => self.run_draft(),
             KeyCode::Char('t') if ctrl => self.tab_action(TabAction::New),
             KeyCode::F(5) if self.editing() => self.run_draft(),
-            KeyCode::F(6) => {
-                let next = match self.focus {
-                    Focus::Command if self.editing() => Focus::Editor,
-                    Focus::Editor | Focus::Command => Focus::Output,
-                    Focus::Output => Focus::Command,
-                };
-                self.set_focus(next);
-            }
+            KeyCode::BackTab | KeyCode::F(6) => self.cycle_focus(),
+            KeyCode::Tab if key.modifiers == KeyModifiers::SHIFT => self.cycle_focus(),
             KeyCode::F(7) => self.tab_action(TabAction::Previous),
             KeyCode::F(8) => self.tab_action(TabAction::Next),
             KeyCode::F(9) => self.close_current(),
             KeyCode::Char(':') if normal_draft => self.set_focus(Focus::Command),
-            KeyCode::Char('+') if normal_draft => self.tab_action(TabAction::New),
             KeyCode::Char(bracket @ ('[' | ']')) if normal_draft => {
                 self.tab_action(if bracket == '[' {
                     TabAction::Previous
@@ -341,10 +335,8 @@ impl App {
                         self.command();
                     }
                 }
-                Focus::Command if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) => {
-                    let forward =
-                        key.code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT);
-                    self.prompt.complete(&self.sources.schemas, forward);
+                Focus::Command if key.code == KeyCode::Tab && key.modifiers.is_empty() => {
+                    self.prompt.complete(&self.sources.schemas);
                 }
                 Focus::Command
                     if !key
@@ -364,6 +356,15 @@ impl App {
                 Focus::Command => {}
             },
         }
+    }
+
+    fn cycle_focus(&mut self) {
+        let next = match self.focus {
+            Focus::Command if self.editing() => Focus::Editor,
+            Focus::Editor | Focus::Command => Focus::Output,
+            Focus::Output => Focus::Command,
+        };
+        self.set_focus(next);
     }
 
     fn set_focus(&mut self, focus: Focus) {
@@ -394,10 +395,13 @@ impl App {
             return;
         }
         if left_click
-            && areas.closes_draft_hint(point)
+            && areas.draft_hint_button.contains(point)
             && let Some(tab) = self.tabs.current_mut()
         {
-            tab.show_draft_hint = false;
+            tab.show_draft_hint = !tab.show_draft_hint;
+            return;
+        }
+        if areas.draft_hint.contains(point) {
             return;
         }
         if left_click && areas.command.contains(point) {
@@ -607,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn bracket_and_plus_shortcuts_only_act_in_normal_mode() {
+    fn bracket_shortcuts_only_act_in_normal_mode() {
         let mut app = App::new().unwrap();
         app.open_editor();
         let areas = Areas::default();
@@ -623,6 +627,11 @@ mod tests {
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.tabs.items.len(), 1);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            &areas,
+        );
         assert_eq!(app.tabs.current().unwrap().id, 2);
         press(&mut app, KeyCode::F(7));
         press(&mut app, KeyCode::Char('i'));
@@ -637,6 +646,32 @@ mod tests {
         assert_eq!(app.tabs.current().unwrap().id, 2);
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.tabs.current().unwrap().id, 1);
+    }
+
+    #[test]
+    fn shift_tab_cycles_focus_and_ctrl_c_closes_the_tab() {
+        let mut app = App::new().unwrap();
+        let areas = Areas::default();
+        let close = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.event(Event::Key(close), &areas);
+        assert!(!app.quit);
+
+        app.open_editor();
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        app.event(Event::Key(shift_tab), &areas);
+        assert!(app.focus == Focus::Output);
+        app.event(Event::Key(shift_tab), &areas);
+        assert!(app.focus == Focus::Command);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            &areas,
+        );
+        assert!(app.focus == Focus::Editor);
+
+        app.event(Event::Key(close), &areas);
+        assert!(!app.editing());
+        assert!(!app.quit);
+        assert!(app.focus == Focus::Command);
     }
 
     #[test]

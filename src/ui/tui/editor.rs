@@ -100,12 +100,12 @@ impl Editor {
     pub fn key(&mut self, key: KeyEvent, catalog: &Catalog) {
         if let Some(completion) = &mut self.completion {
             match key.code {
-                KeyCode::BackTab | KeyCode::Up => {
+                KeyCode::Up => {
                     completion.step(false);
                     return;
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    completion.step(!key.modifiers.contains(KeyModifiers::SHIFT));
+                    completion.step(true);
                     return;
                 }
                 KeyCode::Esc => {
@@ -220,7 +220,7 @@ mod tests {
         editor.paste("Hotel { nXX }");
         editor.state.cursor.col = 9;
         editor.refresh(&catalog);
-        press(&mut editor, &catalog, KeyCode::BackTab);
+        press(&mut editor, &catalog, KeyCode::Up);
         assert_eq!(editor.completion.as_ref().unwrap().selected, 1);
         press(&mut editor, &catalog, KeyCode::Enter);
         assert_eq!(editor.text(), "Hotel { nightly }");

@@ -16,7 +16,9 @@ use super::{
 
 const QUERY_BUTTON: &str = "[ Query ]";
 const CLOSE_BUTTON: &str = "[x]";
-const DRAFT_HINT: &str = " i Insert   Esc Normal mode ";
+const DRAFT_KEYS_BUTTON: &str = "[ Keys ]";
+const DRAFT_HINT_WIDTH: u16 = 30;
+const DRAFT_HINT_HEIGHT: u16 = 6;
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
 const BRAND_GREEN: Color = Color::Rgb(160, 223, 179);
 const BRAND_BACKGROUND: Color = Color::Rgb(17, 28, 23);
@@ -45,7 +47,8 @@ pub(super) struct Areas {
     pub output: Rect,
     pub command: Rect,
     pub query_button: Rect,
-    draft_hint: Rect,
+    pub draft_hint: Rect,
+    pub draft_hint_button: Rect,
     status: Rect,
     keys: Rect,
 }
@@ -106,19 +109,28 @@ impl Areas {
         } else {
             Rect::ZERO
         };
-        let hint_width = (DRAFT_HINT.len() + CLOSE_BUTTON.len()) as u16;
-        let draft_hint = if editor.height >= 3
-            && editor.width >= hint_width + 2
-            && app.tabs.current().is_some_and(|tab| tab.show_draft_hint)
+        let (draft_hint, draft_hint_button) = if editor.height >= DRAFT_HINT_HEIGHT + 5
+            && editor.width >= DRAFT_HINT_WIDTH + 2
+            && let Some(tab) = app.tabs.current()
         {
-            Rect::new(
-                editor.right() - hint_width - 1,
-                editor.bottom() - 1,
-                hint_width,
-                1,
-            )
+            let right = editor.right() - 1;
+            let bottom = editor.bottom() - 1;
+            if tab.show_draft_hint {
+                let hint = Rect::new(
+                    right - DRAFT_HINT_WIDTH,
+                    bottom - DRAFT_HINT_HEIGHT,
+                    DRAFT_HINT_WIDTH,
+                    DRAFT_HINT_HEIGHT,
+                );
+                let width = CLOSE_BUTTON.len() as u16;
+                let close = Rect::new(hint.right() - width - 1, hint.y, width, 1);
+                (hint, close)
+            } else {
+                let width = DRAFT_KEYS_BUTTON.len() as u16;
+                (Rect::ZERO, Rect::new(right - width, bottom, width, 1))
+            }
         } else {
-            Rect::ZERO
+            (Rect::ZERO, Rect::ZERO)
         };
         Self {
             header,
@@ -129,6 +141,7 @@ impl Areas {
             command,
             query_button,
             draft_hint,
+            draft_hint_button,
             status,
             keys,
         }
@@ -139,11 +152,6 @@ impl Areas {
             .iter()
             .find(|tab| tab.area.contains(point))
             .map(|tab| tab.action)
-    }
-
-    pub fn closes_draft_hint(&self, point: Position) -> bool {
-        self.draft_hint.contains(point)
-            && point.x >= self.draft_hint.right() - CLOSE_BUTTON.len() as u16
     }
 }
 
@@ -262,7 +270,7 @@ impl View {
         let areas = Areas::arrange(frame.area(), app);
         self.header(frame, &areas, app);
         self.tabs(frame, &areas, app);
-        self.editor(frame, areas.editor, app);
+        self.editor(frame, &areas, app);
         self.output(frame, areas.output, app);
         self.command(frame, areas.command, app);
         let query_style = if app.editing() && app.active() {
@@ -274,13 +282,7 @@ impl View {
             Paragraph::new(QUERY_BUTTON).style(query_style),
             areas.query_button,
         );
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(DRAFT_HINT, Style::new().dim()),
-                Span::styled(CLOSE_BUTTON, Style::new().bold().reversed()),
-            ])),
-            areas.draft_hint,
-        );
+        self.draft_hint(frame, &areas);
         frame.render_widget(
             Paragraph::new(display_text(&app.status())).style(self.style(Color::Yellow)),
             areas.status,
@@ -288,7 +290,7 @@ impl View {
         let keys = if app.focus == Focus::Command && app.prompt.completion.is_some() {
             "Tab / arrows Select   Enter Accept   Esc Dismiss"
         } else if app.focus == Focus::Command {
-            "Tab Complete   Up/Down History   F6 Focus   help"
+            "Shift+Tab Focus   Tab Complete   Up/Down History   quit Exit"
         } else if app.focus == Focus::Editor
             && app
                 .tabs
@@ -297,9 +299,9 @@ impl View {
         {
             "Tab / arrows Select   Enter Accept   Esc Dismiss"
         } else if app.draft_is_normal() {
-            "F5 Run   F6 Focus   [ ] Tabs   + New tab   F9 Close tab"
+            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   [ ] Tabs"
         } else {
-            "F5 Run   F6 Focus   Ctrl+T New tab   F9 Close tab"
+            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close"
         };
         frame.render_widget(Paragraph::new(keys).style(Style::new().dim()), areas.keys);
         self.prompt_popup(frame, &areas, app);
@@ -411,7 +413,45 @@ impl View {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn editor(&self, frame: &mut Frame, area: Rect, app: &mut App) {
+    fn draft_hint(&self, frame: &mut Frame, areas: &Areas) {
+        let button = if areas.draft_hint.is_empty() {
+            DRAFT_KEYS_BUTTON
+        } else {
+            let accent = self.style(Color::Green);
+            let keys = [
+                ("i", "Insert mode"),
+                ("Esc", "Normal mode"),
+                ("[ ]", "Tabs in Normal mode"),
+                ("Ctrl+R", "Run query"),
+            ];
+            let lines: Vec<_> = keys
+                .into_iter()
+                .map(|(key, action)| {
+                    Line::from(vec![
+                        Span::styled(format!(" {key:<8}"), accent.bold()),
+                        Span::raw(action),
+                    ])
+                })
+                .collect();
+            frame.render_widget(Clear, areas.draft_hint);
+            frame.render_widget(
+                Paragraph::new(lines).block(
+                    Block::bordered()
+                        .title(Line::styled(" Draft keys ", accent.bold()))
+                        .border_style(accent),
+                ),
+                areas.draft_hint,
+            );
+            CLOSE_BUTTON
+        };
+        frame.render_widget(
+            Paragraph::new(button).style(self.brand.reversed()),
+            areas.draft_hint_button,
+        );
+    }
+
+    fn editor(&self, frame: &mut Frame, areas: &Areas, app: &mut App) {
+        let area = areas.editor;
         if area.is_empty() {
             return;
         }
@@ -427,7 +467,10 @@ impl View {
             EditorMode::Search => "SEARCH",
         };
         let block = self.block(format!(" Draft · {mode} "), focused);
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
+        if !areas.draft_hint.is_empty() {
+            inner.height = areas.draft_hint.y.saturating_sub(inner.y);
+        }
         frame.render_widget(block, area);
         let mut theme = EditorTheme::default()
             .base(Style::default())
@@ -561,7 +604,7 @@ impl View {
                 | Output::Schema(text)
                 | Output::History(text) => WidgetText::from(render(text)),
                 Output::Results => WidgetText::from(panel.last_results.as_ref().map_or_else(
-                    || "Click Query or press F5 to run the draft.".into(),
+                    || "Click Query or press Ctrl+R to run the draft.".into(),
                     render,
                 )),
                 Output::Error(error) => {

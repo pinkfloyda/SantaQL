@@ -1324,7 +1324,7 @@ fn cli_two_paths_print_only_json_unless_plan_is_requested() {
     let version = Command::new(binary).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        "santaql 0.0.1"
+        concat!("santaql ", env!("CARGO_PKG_VERSION"))
     );
 }
 

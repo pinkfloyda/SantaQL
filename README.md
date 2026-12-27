@@ -4,9 +4,9 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 ## Get the CLI
 
-**v0.0.1**
+**v0.0.2**
 
-Download the [v0.0.1 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.1/santaql-0.0.1-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.1). The CLI bundles DuckDB and reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.2 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
 
 ### Direct install with curl
 
@@ -15,7 +15,7 @@ On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, 
 ```sh
 (
   set -eu
-  version=0.0.1
+  version=0.0.2
   package="santaql-${version}-macos-arm64"
   release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
   install_dir="${SANTAQL_INSTALL_DIR:-$HOME/.local/bin}"
@@ -43,12 +43,14 @@ brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
 brew install pinkfloyda/santaql/santaql
 ```
 
+For an existing Homebrew installation, run `brew update && brew upgrade pinkfloyda/santaql/santaql`.
+
 ### Cargo
 
 With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
 
 ```sh
-cargo install santaql --version 0.0.1 --locked
+cargo install santaql --version 0.0.2 --locked
 ```
 
 Build from a checkout with a Rust toolchain and a C++ compiler.
@@ -71,6 +73,47 @@ Use `./santaql` for an extracted executable in the current directory, or `./targ
 `--scan` lists each relation's fields and types, including nested Objects and Lists. `--plan` shows the query steps and final result schema.
 
 In the terminal, results are green and plans and schemas are blue. Pipes and files receive plain output. Set `NO_COLOR=1` to turn terminal colors off.
+
+### Interactive workspace
+
+Run `santaql` with no arguments in a terminal, or use `./santaql` from the extracted archive. Run the sample commands from the checkout or the extracted archive directory. At the `santaql>` prompt, enter each line separately.
+
+```text
+load examples/travel/hotels/quickstart/data
+load examples/travel/nycflights/data
+catalog
+schema Hotel
+query
+```
+
+Paste a query into the draft and press F5 or click **Query**. Click **[+]** to try another query in a new tab.
+
+| Query | Result |
+| --- | --- |
+| `Hotel` | Every hotel row and field, including nested rooms and amenities. This is the SantaQL equivalent of `SELECT * FROM Hotel`. |
+| `Hotel { name, roomKinds: rooms.kind } \| order by name` | Harbor Hotel has queen and suite rooms. Park Hotel has an empty room List. |
+| `Flights \| limit 10` | Up to 10 flight rows with every field. |
+
+Count flights by departure airport from the bundled Parquet sample.
+
+```santaql
+Flights
+| group by origin { flights: count() }
+| order by flights desc
+```
+
+The query returns EWR (120,835), JFK (111,279), and LGA (104,662). The hotel examples below show a [join](#join-bookings-to-hotels) and a [summary by room category](#summarize-bookings-by-room-category).
+
+Type `.`, `{`, or `|` for suggestions. Use Tab to cycle and Enter to accept.
+Esc returns to Normal mode after closing any suggestion popup. Press F6 to move between panes and enter `quit` at the command prompt to exit.
+
+- Enter `clear` or press Ctrl+L to clear the current output pane.
+- Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.
+- Press Up and Down at the command prompt to browse history. Enter reruns the selected command. Esc restores anything you were typing.
+
+Tabs have separate drafts and results and share the loaded catalog.
+Press Tab after `load` to complete a folder or data file, or after `schema` to complete a loaded table name.
+If several names match, use Tab or the arrow keys to select one, then press Enter to insert it.
 
 ## Pick the fields you want
 

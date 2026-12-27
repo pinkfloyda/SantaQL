@@ -81,7 +81,7 @@
       <h1 id="intro">Query tables and nested data.</h1>
       <p class="lead">Follow fields through Lists, combine CSV with nested JSON, and summarize rows in readable pipelines. SantaQL runs locally with embedded DuckDB.</p>
       <div class="actions">
-        <a class="button primary" href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.1/santaql-0.0.1-macos-arm64.tar.gz">Download for Apple Silicon</a>
+        <a class="button primary" href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz">Download v0.0.2 for Apple Silicon</a>
         <a class="button" href="reference.html">Read the reference</a>
       </div>
     </div>
@@ -124,11 +124,12 @@
   </section>
 
   <section class="install" id="install" aria-labelledby="install-heading">
-    <h2 id="install-heading">Install SantaQL v0.0.1</h2>
-    <p>The prebuilt CLI is available for macOS on Apple Silicon. Cargo can build the CLI from source on a compatible Rust and C++ toolchain.</p>
+    <h2 id="install-heading">Install SantaQL v0.0.2</h2>
+    <p>The Apple Silicon archive includes DuckDB and two sample datasets. Run <code>santaql</code> to open the interactive workspace. Load the sample datasets, inspect their schemas, and run queries in separate tabs.</p>
     <pre><code>brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
 brew install pinkfloyda/santaql/santaql</code></pre>
-    <p><a href="https://github.com/pinkfloyda/SantaQL#get-the-cli">Direct downloads and Cargo installation</a> · <a href="reference.html#start">Sample data and exercises</a></p>
+    <pre><code>cargo install santaql --version 0.0.2 --locked</code></pre>
+    <p><a href="https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2">Release and checksums</a> · <a href="https://github.com/pinkfloyda/SantaQL#direct-install-with-curl">Install with curl</a> · <a href="reference.html#cli">Try the workspace</a></p>
   </section>
 </main>
 <footer class="frame">

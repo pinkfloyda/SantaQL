@@ -1,0 +1,312 @@
+use std::path::PathBuf;
+
+use crossterm::event::KeyCode;
+use santaql::plan::Catalog;
+
+use super::prompt_completion::{PromptCompletion, load_path};
+
+pub(super) const HELP: &str = "\
+load PATH       Load a file or directory and scan its schema
+catalog         Show relation names and absolute paths
+schema [TABLE]  Show all schemas or one relation
+query           Open or focus a query draft
+new             Open a new query tab
+close           Close the active query tab
+tab NUMBER      Switch to a query tab by number
+clear           Clear the current output pane
+history         Show this session's commands
+help            Show commands and keys
+quit            Exit the workspace
+
+Use quotes around a path with spaces. Click Query to open the draft or run it.
+F5 runs the draft. F6 switches panes. F7/F8 switch tabs.
+Click [+] or press Ctrl+T for a new tab. Click [x] or press F9 to close a tab.
+Press Tab after load or schema for paths or table names.
+Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
+In the draft, use i to insert, Esc for Normal mode, and : for commands.
+Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
+In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
+Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";
+
+pub(super) enum Command<'a> {
+    Load(PathBuf),
+    Catalog,
+    Schema(Option<&'a str>),
+    Query,
+    New,
+    Close,
+    Tab(usize),
+    Clear,
+    History,
+    Help,
+    Quit,
+}
+
+impl<'a> Command<'a> {
+    pub fn parse(input: &'a str) -> Result<Option<Self>, &'static str> {
+        let input = input.trim();
+        let (name, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let arg = arg.trim();
+        let command = match (name, arg) {
+            ("", "") => return Ok(None),
+            ("load", "") => return Err("Usage: load PATH"),
+            ("load", _) => Self::Load(load_path(unquote(arg)?)),
+            ("catalog", "") => Self::Catalog,
+            ("schema", "") => Self::Schema(None),
+            ("schema", _) => Self::Schema(Some(unquote(arg)?)),
+            ("query", "") => Self::Query,
+            ("new", "") => Self::New,
+            ("close", "") => Self::Close,
+            ("tab", number) => Self::Tab(number.parse().map_err(|_| "Usage: tab NUMBER")?),
+            ("clear", "") => Self::Clear,
+            ("history", "") => Self::History,
+            ("help", "") => Self::Help,
+            ("quit", "") => Self::Quit,
+            ("catalog" | "query" | "new" | "close" | "clear" | "history" | "help" | "quit", _) => {
+                return Err("This command takes no arguments.");
+            }
+            _ => return Err("Unknown command. Enter help to see the available commands."),
+        };
+        Ok(Some(command))
+    }
+}
+
+fn unquote(text: &str) -> Result<&str, &'static str> {
+    let mut chars = text.chars();
+    if let Some(quote @ ('"' | '\'' | '`')) = chars.next() {
+        let inner = chars
+            .as_str()
+            .strip_suffix(quote)
+            .ok_or("Missing closing quote.")?;
+        if inner.is_empty() {
+            return Err("Expected a nonempty name or path.");
+        }
+        Ok(inner)
+    } else {
+        Ok(text)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Prompt {
+    chars: Vec<char>,
+    pub cursor: usize,
+    pub entries: Vec<String>,
+    pub selected: Option<usize>,
+    pub completion: Option<PromptCompletion>,
+    saved: (Vec<char>, usize),
+}
+
+impl Prompt {
+    pub fn key(&mut self, key: KeyCode) {
+        if let Some(completion) = &mut self.completion {
+            match key {
+                KeyCode::Up | KeyCode::Down => {
+                    completion.step(key == KeyCode::Down);
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.completion = None;
+                    return;
+                }
+                _ => self.completion = None,
+            }
+        }
+        match key {
+            KeyCode::Up => self.older(),
+            KeyCode::Down => self.newer(),
+            KeyCode::Esc => self.dismiss_history(),
+            KeyCode::Char(ch) => {
+                self.finish_browsing();
+                self.chars.insert(self.cursor, ch);
+                self.cursor += 1;
+            }
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.finish_browsing();
+                self.cursor -= 1;
+                self.chars.remove(self.cursor);
+            }
+            KeyCode::Delete if self.cursor < self.chars.len() => {
+                self.finish_browsing();
+                self.chars.remove(self.cursor);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.chars.len(),
+            _ => {}
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        for ch in text.chars().filter(|ch| !ch.is_control()) {
+            self.key(KeyCode::Char(ch));
+        }
+    }
+
+    pub fn complete(&mut self, catalog: &Catalog, forward: bool) {
+        if let Some(completion) = &mut self.completion {
+            completion.step(forward);
+            return;
+        }
+        let Some(mut completion) = PromptCompletion::suggest(&self.text(), self.cursor, catalog)
+        else {
+            return;
+        };
+        self.finish_browsing();
+        if !forward {
+            completion.step(false);
+        }
+        let unique = completion.items.len() == 1;
+        self.completion = Some(completion);
+        if unique {
+            self.accept_completion();
+        }
+    }
+
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(completion) = self.completion.take() else {
+            return false;
+        };
+        let candidate = &completion.items[completion.selected];
+        self.chars.truncate(completion.start);
+        self.chars.extend(candidate.argument.chars());
+        self.cursor = completion.start + candidate.cursor;
+        true
+    }
+
+    pub fn dismiss_popup(&mut self) {
+        self.completion = None;
+        self.dismiss_history();
+    }
+
+    pub fn submit(&mut self) -> String {
+        self.completion = None;
+        let input: String = std::mem::take(&mut self.chars).into_iter().collect();
+        self.cursor = 0;
+        self.finish_browsing();
+        if !input.trim().is_empty() && self.entries.last() != Some(&input) {
+            self.entries.push(input.clone());
+        }
+        input
+    }
+
+    pub fn dismiss_history(&mut self) {
+        if self.selected.take().is_some() {
+            (self.chars, self.cursor) = std::mem::take(&mut self.saved);
+        }
+    }
+
+    fn finish_browsing(&mut self) {
+        self.selected = None;
+        self.saved = Default::default();
+    }
+
+    fn older(&mut self) {
+        if let Some(index) = self.selected {
+            self.recall(index.saturating_sub(1));
+        } else if !self.entries.is_empty() {
+            self.saved = (std::mem::take(&mut self.chars), self.cursor);
+            self.recall(self.entries.len() - 1);
+        }
+    }
+
+    fn newer(&mut self) {
+        if let Some(index) = self.selected {
+            if index + 1 < self.entries.len() {
+                self.recall(index + 1);
+            } else {
+                self.dismiss_history();
+            }
+        }
+    }
+
+    fn recall(&mut self, index: usize) {
+        self.chars = self.entries[index].chars().collect();
+        self.cursor = self.chars.len();
+        self.selected = Some(index);
+    }
+
+    pub fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_completion_cycles_and_preserves_table_names_with_spaces() {
+        let catalog = Catalog::from([("Hotel".into(), vec![]), ("Hotel Archive".into(), vec![])]);
+        let mut prompt = Prompt::default();
+        prompt.paste("schema");
+        prompt.complete(&catalog, true);
+        assert_eq!(prompt.text(), "schema");
+        prompt.complete(&catalog, false);
+        assert!(prompt.accept_completion());
+        assert_eq!(prompt.text(), "schema \"Hotel Archive\"");
+        assert!(matches!(
+            Command::parse(&prompt.submit()),
+            Ok(Some(Command::Schema(Some("Hotel Archive"))))
+        ));
+
+        prompt.paste("schema hotel a");
+        prompt.complete(&catalog, true);
+        assert!(prompt.completion.is_none());
+        assert_eq!(prompt.text(), "schema \"Hotel Archive\"");
+    }
+
+    #[test]
+    fn path_completion_keeps_the_rest_of_a_path_when_editing_in_the_middle() {
+        let catalog = Catalog::new();
+        let mut prompt = Prompt::default();
+        let root = env!("CARGO_MANIFEST_DIR");
+        let prefix = format!("load \"{root}/examples/trav");
+        prompt.paste(&format!("{prefix}XX/hotels\""));
+        prompt.cursor = prefix.chars().count();
+        prompt.complete(&catalog, true);
+        assert_eq!(
+            prompt.text(),
+            format!("load \"{root}/examples/travel/hotels\"")
+        );
+        let before: String = prompt.text().chars().take(prompt.cursor).collect();
+        assert!(before.ends_with("/travel"));
+
+        prompt.submit();
+        prompt.paste("load ~");
+        if std::env::home_dir().is_some() {
+            prompt.complete(&catalog, true);
+            assert_eq!(
+                prompt.text(),
+                format!("load ~{}", std::path::MAIN_SEPARATOR)
+            );
+        }
+    }
+
+    #[test]
+    fn history_restores_the_unfinished_line_and_can_submit_a_recalled_command() {
+        let mut prompt = Prompt::default();
+        prompt.paste("catalog");
+        assert_eq!(prompt.submit(), "catalog");
+        prompt.paste("schema Hotel");
+        prompt.submit();
+        prompt.paste("load hôt");
+        prompt.key(KeyCode::Left);
+        let cursor = prompt.cursor;
+        prompt.key(KeyCode::Up);
+        assert_eq!(prompt.text(), "schema Hotel");
+        prompt.key(KeyCode::Up);
+        assert_eq!(prompt.text(), "catalog");
+        prompt.key(KeyCode::Down);
+        prompt.key(KeyCode::Down);
+        assert_eq!(prompt.text(), "load hôt");
+        assert_eq!(prompt.cursor, cursor);
+        prompt.key(KeyCode::Up);
+        prompt.key(KeyCode::Esc);
+        assert_eq!(prompt.text(), "load hôt");
+        prompt.key(KeyCode::Up);
+        assert_eq!(prompt.submit(), "schema Hotel");
+        assert_eq!(prompt.entries, ["catalog", "schema Hotel"]);
+    }
+}

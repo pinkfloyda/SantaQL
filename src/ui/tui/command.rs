@@ -24,8 +24,9 @@ Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+C to cl
 Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, and : for commands.
-Click [x] on Draft keys to hide the panel. Click Keys to reopen it.
-In Normal mode, [ and ] cycle through tabs.
+Click [x] on Vim keys to hide the panel. Click Keys to reopen it.
+Use Ctrl+[ and Ctrl+] to switch tabs.
+If your terminal sends Ctrl+[ as Esc, click the tab or enter tab NUMBER.
 Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
 Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";

@@ -5,6 +5,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
+    symbols::border,
     text::{Line, Span, Text as WidgetText},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
@@ -18,7 +19,7 @@ const QUERY_BUTTON: &str = "[ Query ]";
 const CLOSE_BUTTON: &str = "[x]";
 const DRAFT_KEYS_BUTTON: &str = "[ Keys ]";
 const DRAFT_HINT_WIDTH: u16 = 30;
-const DRAFT_HINT_HEIGHT: u16 = 6;
+const DRAFT_HINT_HEIGHT: u16 = 7;
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
 const BRAND_GREEN: Color = Color::Rgb(160, 223, 179);
 const BRAND_BACKGROUND: Color = Color::Rgb(17, 28, 23);
@@ -109,12 +110,12 @@ impl Areas {
         } else {
             Rect::ZERO
         };
-        let (draft_hint, draft_hint_button) = if editor.height >= DRAFT_HINT_HEIGHT + 5
+        let (draft_hint, draft_hint_button) = if editor.height >= DRAFT_HINT_HEIGHT + 4
             && editor.width >= DRAFT_HINT_WIDTH + 2
             && let Some(tab) = app.tabs.current()
         {
-            let right = editor.right() - 1;
-            let bottom = editor.bottom() - 1;
+            let right = editor.right();
+            let bottom = editor.bottom();
             if tab.show_draft_hint {
                 let hint = Rect::new(
                     right - DRAFT_HINT_WIDTH,
@@ -127,7 +128,10 @@ impl Areas {
                 (hint, close)
             } else {
                 let width = DRAFT_KEYS_BUTTON.len() as u16;
-                (Rect::ZERO, Rect::new(right - width, bottom, width, 1))
+                (
+                    Rect::ZERO,
+                    Rect::new(right - width - 1, bottom - 1, width, 1),
+                )
             }
         } else {
             (Rect::ZERO, Rect::ZERO)
@@ -238,6 +242,7 @@ pub(super) struct View {
     color: bool,
     ascii: bool,
     brand: Style,
+    draft_hint_style: Style,
 }
 
 impl View {
@@ -249,6 +254,7 @@ impl View {
         let ascii = locale.is_some_and(|value| value == "C" || value == "POSIX");
         let color = env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         let mut brand = Style::new().bold();
+        let mut draft_hint_style = Style::new();
         if color {
             let truecolor = env::var("COLORTERM").is_ok_and(|value| {
                 value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
@@ -258,11 +264,17 @@ impl View {
             } else {
                 brand.fg(Color::Green)
             };
+            draft_hint_style = if truecolor {
+                draft_hint_style.fg(BRAND_BACKGROUND).bg(BRAND_GREEN)
+            } else {
+                draft_hint_style.fg(Color::Black).bg(Color::LightGreen)
+            };
         }
         Self {
             color,
             ascii,
             brand,
+            draft_hint_style,
         }
     }
 
@@ -299,7 +311,7 @@ impl View {
         {
             "Tab / arrows Select   Enter Accept   Esc Dismiss"
         } else if app.draft_is_normal() {
-            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   [ ] Tabs"
+            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   Ctrl+[ / Ctrl+] Tabs"
         } else {
             "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close"
         };
@@ -414,38 +426,43 @@ impl View {
     }
 
     fn draft_hint(&self, frame: &mut Frame, areas: &Areas) {
-        let button = if areas.draft_hint.is_empty() {
-            DRAFT_KEYS_BUTTON
+        let (button, button_style) = if areas.draft_hint.is_empty() {
+            (DRAFT_KEYS_BUTTON, self.brand.reversed())
         } else {
-            let accent = self.style(Color::Green);
             let keys = [
-                ("i", "Insert mode"),
-                ("Esc", "Normal mode"),
-                ("[ ]", "Tabs in Normal mode"),
-                ("Ctrl+R", "Run query"),
+                ("h j k l", "Left/down/up/right"),
+                ("w b e", "Next/back/word end"),
+                ("0 ^ $", "Line start/text/end"),
+                ("gg G", "First/last line"),
+                ("i Esc", "Insert/Normal mode"),
             ];
             let lines: Vec<_> = keys
                 .into_iter()
                 .map(|(key, action)| {
                     Line::from(vec![
-                        Span::styled(format!(" {key:<8}"), accent.bold()),
+                        Span::styled(format!(" {key:<8}"), Style::new().bold()),
                         Span::raw(action),
                     ])
                 })
                 .collect();
             frame.render_widget(Clear, areas.draft_hint);
             frame.render_widget(
-                Paragraph::new(lines).block(
+                Paragraph::new(lines).style(self.draft_hint_style).block(
                     Block::bordered()
-                        .title(Line::styled(" Draft keys ", accent.bold()))
-                        .border_style(accent),
+                        .border_set(border::Set {
+                            top_right: "┤",
+                            bottom_left: "┴",
+                            ..border::PLAIN
+                        })
+                        .title(Line::styled(" Vim keys ", Style::new().bold()))
+                        .style(self.draft_hint_style),
                 ),
                 areas.draft_hint,
             );
-            CLOSE_BUTTON
+            (CLOSE_BUTTON, self.draft_hint_style.bold().reversed())
         };
         frame.render_widget(
-            Paragraph::new(button).style(self.brand.reversed()),
+            Paragraph::new(button).style(button_style),
             areas.draft_hint_button,
         );
     }

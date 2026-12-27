@@ -16,6 +16,7 @@ use std::{
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
@@ -43,13 +44,23 @@ pub(super) fn run(path: Option<PathBuf>) -> Result<()> {
 fn workspace(app: &mut App) -> io::Result<()> {
     let mut stdout = io::stdout();
     enable_raw_mode()?;
-    let _restore = RestoreTerminal;
+    let mut restore = RestoreTerminal {
+        keyboard_enhanced: false,
+    };
     execute!(
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    match execute!(
+        stdout,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    ) {
+        Ok(()) => restore.keyboard_enhanced = true,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+        Err(error) => return Err(error),
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let view = View::new();
     let mut areas = Areas::default();
@@ -69,10 +80,15 @@ fn workspace(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
-struct RestoreTerminal;
+struct RestoreTerminal {
+    keyboard_enhanced: bool,
+}
 
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
+        if self.keyboard_enhanced {
+            let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),

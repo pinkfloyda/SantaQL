@@ -1,4 +1,5 @@
 use std::{
+    path::PathBuf,
     sync::mpsc::{Receiver, Sender, TryRecvError},
     time::Instant,
 };
@@ -415,11 +416,7 @@ impl App {
             self.panel_mut().status.clear();
         }
         let output = match Command::parse(&input) {
-            Ok(Some(Command::Load(path))) => {
-                let status = format!("Loading {}", path.display());
-                self.submit(Job::Load(path), status);
-                return;
-            }
+            Ok(Some(Command::Load(path))) => return self.load(path),
             Ok(Some(Command::Catalog)) => {
                 let catalog = self
                     .sources
@@ -551,6 +548,11 @@ impl App {
             let status = format!("Running Query {}", tab.id);
             self.submit(Job::Query(draft), status);
         }
+    }
+
+    pub fn load(&mut self, path: PathBuf) {
+        let label = format!("Loading {}", path.display());
+        self.submit(Job::Load(path), label);
     }
 
     fn submit(&mut self, job: Job, label: String) {

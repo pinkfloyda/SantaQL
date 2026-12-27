@@ -47,7 +47,9 @@ pub(super) fn run() -> Result<()> {
         match argument.as_str() {
             "--help" | "-h" => {
                 #[cfg(feature = "tui")]
-                println!("Run santaql with no arguments in a terminal to open the workspace.\n");
+                println!(
+                    "Open the workspace in a terminal with santaql or santaql DATA_PATH.\n+                     A data file or directory is loaded at startup.\n"
+                );
                 print!("{USAGE}");
                 return Ok(());
             }

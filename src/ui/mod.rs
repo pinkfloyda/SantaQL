@@ -9,14 +9,24 @@ pub fn run() -> santaql::Result<()> {
         use std::{
             env,
             io::{self, IsTerminal},
+            path::PathBuf,
         };
 
-        if env::args_os().len() == 1
-            && io::stdin().is_terminal()
+        if io::stdin().is_terminal()
             && io::stdout().is_terminal()
             && !env::var_os("TERM").is_some_and(|term| term == "dumb")
         {
-            return tui::run();
+            let mut args = env::args_os().skip(1);
+            match (args.next(), args.next()) {
+                (None, None) => return tui::run(None),
+                (Some(argument), None) if !argument.as_encoded_bytes().starts_with(b"-") => {
+                    let path = PathBuf::from(argument);
+                    if tui::is_data_path(&path) {
+                        return tui::run(Some(path));
+                    }
+                }
+                _ => {}
+            }
         }
     }
     cli::run()

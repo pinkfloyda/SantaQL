@@ -100,7 +100,14 @@ In the terminal, results are green and plans and schemas are blue. Pipes and fil
 
 ### Interactive workspace
 
-Run `santaql` with no arguments in a terminal, or use `./santaql` from the extracted archive. Run the sample commands from the checkout or the extracted archive directory. At the `santaql>` prompt, enter each line separately.
+Run `santaql` in a terminal, or use `./santaql` from the extracted archive. With a build from the current checkout, pass one data directory or file to load it at startup.
+
+```sh
+./target/release/santaql examples/travel/hotels/quickstart/data
+./target/release/santaql examples/travel/hotels/quickstart/data/Hotel.json
+```
+
+From the checkout or the extracted archive directory, you can also load data at the `santaql>` prompt. Enter each line separately.
 
 ```text
 load examples/travel/hotels/quickstart/data

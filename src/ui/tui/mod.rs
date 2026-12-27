@@ -9,6 +9,7 @@ mod view;
 
 use std::{
     io,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,8 +28,15 @@ use self::{
     view::{Areas, View},
 };
 
-pub(super) fn run() -> Result<()> {
+pub(super) fn is_data_path(path: &Path) -> bool {
+    path.is_dir() || session::is_data_file(path)
+}
+
+pub(super) fn run(path: Option<PathBuf>) -> Result<()> {
     let mut app = App::new()?;
+    if let Some(path) = path {
+        app.load(path);
+    }
     workspace(&mut app).map_err(|error| Error(error.to_string()))
 }
 
@@ -73,5 +81,21 @@ impl Drop for RestoreTerminal {
             LeaveAlternateScreen,
             crossterm::cursor::Show
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_paths_distinguish_data_from_query_files() {
+        let sample =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/travel/hotels/quickstart");
+        assert!(is_data_path(&sample.join("data")));
+        assert!(is_data_path(&sample.join("data/Hotel.json")));
+        assert!(is_data_path(&sample.join("data/Booking.csv")));
+        assert!(!is_data_path(&sample.join("stays.santaql")));
+        assert!(!is_data_path(&sample.join("data/Hotel.schema.json")));
     }
 }

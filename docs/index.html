@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="SantaQL is a read-only query language for tables and nested data. Query CSV, JSON, and Parquet locally with one CLI.">
+<meta name="description" content="Query CSV, JSON, JSONL, and Parquet locally with SantaQL. Explore your data in an interactive terminal workspace or run queries from the command line.">
 <title>SantaQL · Query tables and nested data</title>
 <style>
   :root {
@@ -31,14 +31,14 @@
   nav { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; }
   nav a { color: var(--ink); text-decoration: none; }
   nav a:hover { text-decoration: underline; }
-  .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: center;
-          gap: clamp(1.6rem, 5vw, 4rem); padding-block: clamp(2.5rem, 8vw, 6rem); }
+  .hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: end;
+          gap: clamp(1.2rem, 5vw, 4rem); padding-block: clamp(2.4rem, 6vw, 4.5rem) 2.7rem; }
   h1, h2 { line-height: 1.08; letter-spacing: -.045em; margin: 0; }
   h1 { font-size: clamp(2.6rem, 6.4vw, 4.7rem); }
   h2 { font-size: clamp(1.65rem, 3vw, 2.2rem); }
   h3 { margin: 0 0 .5rem; }
   p { margin: .65rem 0 1rem; }
-  .lead { color: var(--muted); font-size: clamp(1.06rem, 2vw, 1.22rem); max-width: 39ch; }
+  .lead { color: var(--muted); font-size: clamp(1.06rem, 2vw, 1.22rem); max-width: 40ch; margin-top: 0; }
   .actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: 1.5rem; }
   .button { display: inline-block; padding: .65rem 1rem; border: 1px solid var(--line); border-radius: .45rem;
             text-decoration: none; font-weight: 650; }
@@ -51,16 +51,30 @@
   pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; background: var(--code);
         color: var(--code-ink); font-size: .87rem; line-height: 1.52; }
   .keyword { color: var(--syntax); }
-  .examples, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
+  .workspace, .examples, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
+  .terminal-shot { display: block; overflow: hidden; margin-top: 1.15rem; background: #101c17;
+                   border: 1px solid var(--line); border-radius: .65rem; }
+  .terminal-shot img { display: block; width: 100%; height: auto; }
+  .features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+              gap: .9rem 1.4rem; margin: 1.3rem 0 0; }
+  .features dt { font-weight: 700; }
+  .features dd { margin: .3rem 0 0; color: var(--muted); }
+  .section-intro { max-width: 65ch; color: var(--muted); }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
-  .install pre { margin-top: 1rem; }
+  .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .platform-links { list-style: none; padding: 0; margin: .9rem 0; }
+  .platform-links li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .8rem; padding-block: .35rem; }
+  .platform-links li + li { border-top: 1px solid var(--line); }
+  .platform-links strong { min-width: 4.4rem; }
+  .source-install, .example-feature { margin-top: 1rem; }
+  .source-install pre { margin-bottom: 0; }
   footer { border-top: 1px solid var(--line); padding-block: 1.45rem; color: var(--muted); font-size: .95rem; }
   @media (max-width: 49rem) { .hero { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 34rem) {
     .frame { width: calc(100% - 2rem); }
     header .frame { flex-wrap: wrap; }
-    .grid { grid-template-columns: minmax(0, 1fr); }
+    .grid, .features { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
@@ -69,6 +83,7 @@
   <div class="frame">
     <a class="brand" href="./">SantaQL</a>
     <nav aria-label="Main navigation">
+      <a href="#workspace">Terminal workspace</a>
       <a href="reference.html">Language reference</a>
       <a href="#install">Install</a>
       <a href="https://github.com/pinkfloyda/SantaQL">GitHub</a>
@@ -77,31 +92,67 @@
 </header>
 <main class="frame">
   <section class="hero" aria-labelledby="intro">
+    <h1 id="intro">Query tables and nested data.</h1>
     <div>
-      <h1 id="intro">Query tables and nested data.</h1>
-      <p class="lead">Follow fields through Lists, combine CSV with nested JSON, and summarize rows in readable pipelines. SantaQL runs locally with embedded DuckDB.</p>
+      <p class="lead">Explore CSV, JSON, JSONL, and Parquet in your terminal. Follow nested fields, join files, and summarize rows in readable pipelines. SantaQL runs locally with embedded DuckDB.</p>
       <div class="actions">
-        <a class="button primary" href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz">Download v0.0.2 for Apple Silicon</a>
-        <a class="button" href="reference.html">Read the reference</a>
+        <a class="button primary" href="#install">Install SantaQL v0.0.2</a>
+        <a class="button" href="#workspace">See the workspace</a>
       </div>
     </div>
-    <figure class="panel">
-      <pre><code>Hotel [h] {
-    name,
-    rooms [r] {
-        kind,
-        stays: <span class="keyword">collect</span>(
-            Booking
-            | <span class="keyword">filter</span> hotelId == h.id and kind == r.kind
-                and confirmed
-            { id, nights, cost: nights * r.nightly }
-            | <span class="keyword">order by</span> id
-        ),
-    },
-}
-| <span class="keyword">order by</span> name</code></pre>
-      <figcaption>Match CSV bookings to rooms in JSON. Keep each confirmed stay inside its room and calculate its cost.</figcaption>
+  </section>
+
+  <section class="workspace" id="workspace" aria-labelledby="workspace-heading">
+    <h2 id="workspace-heading">Terminal workspace</h2>
+    <p class="section-intro">Run <code>santaql</code> with no arguments to open the workspace. Load files, write a query in a tab, then run it with F5 or the Query button.</p>
+    <figure>
+      <a class="terminal-shot" href="assets/santaql-workspace.png" aria-label="Open the full-size terminal screenshot">
+        <img src="assets/santaql-workspace.png" width="1704" height="796" alt="SantaQL with two query tabs, a hotel query on the left, and two JSON result rows on the right">
+      </a>
+      <figcaption>SantaQL v0.0.2 querying the sample hotels and their room categories. <a href="assets/santaql-workspace.png">View full size</a></figcaption>
     </figure>
+    <dl class="features">
+      <div>
+        <dt>Load and inspect</dt>
+        <dd>Register files or folders with <code>load</code>. Use <code>catalog</code> for source paths and <code>schema</code> for fields and types.</dd>
+      </div>
+      <div>
+        <dt>Write with completion</dt>
+        <dd>Use Vim-style keys in the editor. Get suggestions for tables, nested fields, and pipeline stages as you type.</dd>
+      </div>
+      <div>
+        <dt>Keep queries in tabs</dt>
+        <dd>Each tab keeps its own draft and results. All tabs share the catalog. Use Up and Down to recall commands at the prompt.</dd>
+      </div>
+    </dl>
+    <p><a href="reference.html#start">Download sample data</a> · <a href="reference.html#cli">Workspace quickstart</a></p>
+  </section>
+
+  <section class="install" id="install" aria-labelledby="install-heading">
+    <h2 id="install-heading">Install SantaQL v0.0.2</h2>
+    <div class="grid">
+      <article class="panel" id="install-macos">
+        <h3>macOS on Apple Silicon</h3>
+        <p>Homebrew is the recommended way to install and upgrade SantaQL on Apple Silicon.</p>
+        <pre><code>brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
+brew install pinkfloyda/santaql/santaql</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz">Download the archive</a> · <a href="https://github.com/pinkfloyda/SantaQL#direct-install-with-curl">Install with curl</a></p>
+      </article>
+      <article class="panel" id="install-linux">
+        <h3>Linux</h3>
+        <p>Download a standalone binary. Both builds were tested on Ubuntu 22.04.</p>
+        <ul class="platform-links">
+          <li><strong>x86-64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-x86_64" aria-label="Download the Linux x86-64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-x86_64.sha256" aria-label="Download the Linux x86-64 checksum">Checksum</a></li>
+          <li><strong>ARM64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-arm64" aria-label="Download the Linux ARM64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-arm64.sha256" aria-label="Download the Linux ARM64 checksum">Checksum</a></li>
+        </ul>
+        <p><a href="https://github.com/pinkfloyda/SantaQL#direct-linux-download-with-wget">Install with wget</a> · <a href="https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2">Archives with sample data</a></p>
+      </article>
+    </div>
+    <article class="panel source-install" id="install-cargo">
+      <h3>Build from source with Cargo</h3>
+      <p>Use a current Rust toolchain and a C++ compiler to build the <a href="https://crates.io/crates/santaql/0.0.2">crates.io package</a>.</p>
+      <pre><code>cargo install santaql --version 0.0.2 --locked</code></pre>
+    </article>
   </section>
 
   <section class="examples" aria-labelledby="examples">
@@ -121,17 +172,26 @@
         <a href="reference.html#statistics">Groups and statistics</a>
       </article>
     </div>
+    <figure class="panel example-feature">
+      <h3>Nest matching bookings inside each room</h3>
+      <pre><code>Hotel [h] {
+    name,
+    rooms [r] {
+        kind,
+        stays: <span class="keyword">collect</span>(
+            Booking
+            | <span class="keyword">filter</span> hotelId == h.id and kind == r.kind
+                and confirmed
+            { id, nights, cost: nights * r.nightly }
+            | <span class="keyword">order by</span> id
+        ),
+    },
+}
+| <span class="keyword">order by</span> name</code></pre>
+      <figcaption>Match CSV bookings to rooms in JSON. Keep each confirmed stay inside its room and calculate its cost.</figcaption>
+    </figure>
   </section>
 
-  <section class="install" id="install" aria-labelledby="install-heading">
-    <h2 id="install-heading">Install SantaQL v0.0.2</h2>
-    <p>The Apple Silicon archive includes DuckDB and two sample datasets. Run <code>santaql</code> to open the interactive workspace. Load the sample datasets, inspect their schemas, and run queries in separate tabs.</p>
-    <p>For Linux, download the standalone executable for <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-x86_64">x86-64</a> or <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-arm64">ARM64</a>. Follow the <a href="https://github.com/pinkfloyda/SantaQL#direct-linux-download-with-wget">wget and checksum instructions</a> to verify and run it.</p>
-    <pre><code>brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
-brew install pinkfloyda/santaql/santaql</code></pre>
-    <pre><code>cargo install santaql --version 0.0.2 --locked</code></pre>
-    <p><a href="https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2">Release and checksums</a> · <a href="https://github.com/pinkfloyda/SantaQL#direct-install-with-curl">Install with curl</a> · <a href="reference.html#cli">Try the workspace</a></p>
-  </section>
 </main>
 <footer class="frame">
   <a href="https://github.com/pinkfloyda/SantaQL">Source on GitHub</a> · <a href="https://crates.io/crates/santaql">crates.io</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/LICENSE">MIT license</a>

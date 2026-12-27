@@ -2,6 +2,8 @@ name: Linux release binaries
 
 on:
   push:
+    branches:
+      - 'release/v*'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -28,12 +30,21 @@ jobs:
           - runner: ubuntu-22.04-arm
             arch: arm64
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_REF: ${{ inputs.tag || github.ref_name }}
       RUST_VERSION: '1.101.0'
     steps:
+      - name: Resolve the release tag
+        run: echo "RELEASE_TAG=${RELEASE_REF#release/}" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: release-checks
           persist-credentials: false
 
       - name: Build from the release tag
@@ -120,7 +131,7 @@ jobs:
             sudo apt-get install -y openssh-server
           fi
           root="dist/staging/$PACKAGE"
-          python3 scripts/smoke-ssh.py "$root/santaql" "$root/examples/travel/hotels/quickstart/data"
+          python3 release-checks/scripts/smoke-ssh.py "$root/santaql" "$root/examples/travel/hotels/quickstart/data"
 
       - uses: actions/upload-artifact@v7
         with:

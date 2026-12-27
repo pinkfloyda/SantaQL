@@ -101,12 +101,15 @@ DisableForwarding yes
                     output.extend(chunk)
 
             try:
-                wait_for(b"Loaded Hotel")
+                # The status is contiguous even when redraws position each word
+                # of the load report separately with cursor escapes.
+                wait_for(b"2 tables")
                 assert b"\x1b[?1049h" in output
                 os.write(master, b"query\r")
                 wait_for(b"Draft")
                 os.write(master, b"\x1b[200~Hotel { name } | order by name\x1b[201~\x12")
-                wait_for(b"Harbor Hotel")
+                wait_for(b"Harbor")
+                wait_for(b"Park")
                 os.write(master, b"\x03quit\r")
                 wait_for(b"\x1b[?1049l")
                 assert process.wait(timeout=10) == 0

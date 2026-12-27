@@ -99,7 +99,7 @@
     <div>
       <p class="lead">Explore CSV, JSON, JSONL, and Parquet in your terminal. Follow nested fields, join files, and summarize rows in readable pipelines. SantaQL runs locally with embedded DuckDB.</p>
       <div class="actions">
-        <a class="button primary" href="#install">Install SantaQL v0.0.2</a>
+        <a class="button primary" href="#install">Install SantaQL v0.0.3</a>
         <a class="button" href="#workspace">See the workspace</a>
       </div>
     </div>
@@ -107,40 +107,40 @@
 
   <section class="workspace" id="workspace" aria-labelledby="workspace-heading">
     <h2 id="workspace-heading">Terminal workspace</h2>
-    <p class="section-intro">Run <code>santaql</code> to open the workspace and draft SantaQL queries in a Vim-like editor. Press F5 to see the JSON results beside your draft.</p>
+    <p class="section-intro">Run <code>santaql</code> to open the workspace and draft SantaQL queries in a Vim-like editor. Press Ctrl+R to see the JSON results beside your draft.</p>
     <figure>
       <a class="terminal-shot" href="assets/santaql-workspace.png" aria-label="Open the full-size terminal screenshot">
         <img src="assets/santaql-workspace.png" width="1704" height="558" alt="A hotel query in SantaQL’s Vim-like draft editor on the left and its two JSON result rows on the right">
       </a>
-      <figcaption>SantaQL v0.0.2 querying the sample hotels and their room categories. <a href="assets/santaql-workspace.png">View full size</a></figcaption>
+      <figcaption>SantaQL querying the sample hotels and their room categories. <a href="assets/santaql-workspace.png">View full size</a></figcaption>
     </figure>
     <p><a href="reference.html#start">Download sample data</a> · <a href="reference.html#cli">Workspace quickstart</a></p>
   </section>
 
   <section class="install" id="install" aria-labelledby="install-heading">
-    <h2 id="install-heading">Install SantaQL v0.0.2</h2>
+    <h2 id="install-heading">Install SantaQL v0.0.3</h2>
     <div class="grid">
       <article class="panel" id="install-macos">
         <h3>macOS on Apple Silicon</h3>
         <p>Homebrew is the recommended way to install and upgrade SantaQL on Apple Silicon.</p>
         <pre><code>brew tap pinkfloyda/santaql https://github.com/pinkfloyda/SantaQL.git
 brew install pinkfloyda/santaql/santaql</code></pre>
-        <p><a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz">Download the archive</a> · <a href="https://github.com/pinkfloyda/SantaQL#direct-install-with-curl">Install with curl</a></p>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-macos-arm64.tar.gz">Download the archive</a> · <a href="https://github.com/pinkfloyda/SantaQL#direct-install-with-curl">Install with curl</a></p>
       </article>
       <article class="panel" id="install-linux">
         <h3>Linux</h3>
         <p>Download a standalone binary. Both builds were tested on Ubuntu 22.04.</p>
         <ul class="platform-links">
-          <li><strong>x86-64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-x86_64" aria-label="Download the Linux x86-64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-x86_64.sha256" aria-label="Download the Linux x86-64 checksum">Checksum</a></li>
-          <li><strong>ARM64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-arm64" aria-label="Download the Linux ARM64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-linux-arm64.sha256" aria-label="Download the Linux ARM64 checksum">Checksum</a></li>
+          <li><strong>x86-64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-linux-x86_64" aria-label="Download the Linux x86-64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-linux-x86_64.sha256" aria-label="Download the Linux x86-64 checksum">Checksum</a></li>
+          <li><strong>ARM64</strong> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-linux-arm64" aria-label="Download the Linux ARM64 executable">Executable</a> <a href="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-linux-arm64.sha256" aria-label="Download the Linux ARM64 checksum">Checksum</a></li>
         </ul>
-        <p><a href="https://github.com/pinkfloyda/SantaQL#direct-linux-download-with-wget">Install with wget</a> · <a href="https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2">Archives with sample data</a></p>
+        <p><a href="https://github.com/pinkfloyda/SantaQL#direct-linux-download-with-wget">Install with wget</a> · <a href="https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.3">Archives with sample data</a></p>
       </article>
     </div>
     <article class="panel source-install" id="install-cargo">
       <h3>Build from source with Cargo</h3>
-      <p>Use a current Rust toolchain and a C++ compiler to build the <a href="https://crates.io/crates/santaql/0.0.2">crates.io package</a>.</p>
-      <pre><code>cargo install santaql --version 0.0.2 --locked</code></pre>
+      <p>Use a current Rust toolchain and a C++ compiler to build the <a href="https://crates.io/crates/santaql/0.0.3">crates.io package</a>.</p>
+      <pre><code>cargo install santaql --version 0.0.3 --locked</code></pre>
     </article>
   </section>
 

@@ -17,21 +17,25 @@ use super::{
 
 const QUERY_BUTTON: &str = "[ Query ]";
 const CLOSE_BUTTON: &str = "[x]";
-const DRAFT_KEYS_BUTTON: &str = "[ Keys ]";
+const DRAFT_KEYS_BUTTON: &str = "[ Hotkeys ]";
+const DRAFT_KEYS_TITLE: &str = "Hotkeys (Vim-like)";
 const DRAFT_HINT_WIDTH: u16 = 42;
-const VIM_KEYS: [(&str, &str); 13] = [
+const VIM_KEYS: &[(&str, &str)] = &[
     ("i / Esc", "Insert / Normal mode"),
+    ("", "Below are for Normal mode only"),
     ("v / V", "Select characters / lines"),
     ("h j k l", "Left / down / up / right"),
     ("w b e", "Next word / back / word end"),
     ("0 / $", "Line start / end"),
     ("gg / G", "First / last line"),
-    ("O / o", "New line above / below"),
+    ("O / o", "Line before / after current"),
     ("A", "Append at end of line"),
-    ("x / dw", "Delete character / word"),
-    ("D / dd", "Delete to end / whole line"),
-    ("yw / yy", "Yank word / line"),
-    ("p / P", "Paste after / before"),
+    ("x", "Delete character"),
+    ("dw", "Cut to next word, with spaces"),
+    ("d$", "Cut to end of line"),
+    ("dd", "Cut current line"),
+    ("yw / yy", "Yank (copy) word / line"),
+    ("p / P", "Paste after / before cursor"),
     ("u", "Undo"),
 ];
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
@@ -336,7 +340,7 @@ impl View {
         {
             "Tab / arrows Select   Enter Accept   Esc Dismiss"
         } else if app.draft_is_normal() {
-            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   Ctrl+[ / Ctrl+] Tabs"
+            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   Ctrl+P / Ctrl+N Tabs"
         } else {
             "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close"
         };
@@ -461,15 +465,27 @@ impl View {
                 .map_or(0, |tab| tab.draft_hint_offset)
                 .min(areas.draft_hint_scroll_limit());
             let title = if count < VIM_KEYS.len() {
-                format!(" Vim keys · scroll {}/{} ", offset + 1, VIM_KEYS.len())
+                format!(
+                    " {DRAFT_KEYS_TITLE} · scroll {}/{} ",
+                    offset + 1,
+                    VIM_KEYS.len()
+                )
             } else {
-                " Vim keys ".to_owned()
+                format!(" {DRAFT_KEYS_TITLE} ")
             };
+            let inner_width = usize::from(areas.draft_hint.width - 2);
             let lines: Vec<_> = VIM_KEYS
                 .iter()
                 .skip(offset)
                 .take(count)
-                .map(|(key, action)| Line::from(format!(" {key:<8} {action}")))
+                .map(|(key, action)| {
+                    Line::from(if key.is_empty() {
+                        let tail = "─".repeat(inner_width.saturating_sub(action.len() + 4));
+                        format!("── {action} {tail}")
+                    } else {
+                        format!(" {key:<8} {action}")
+                    })
+                })
                 .collect();
             frame.render_widget(Clear, areas.draft_hint);
             frame.render_widget(

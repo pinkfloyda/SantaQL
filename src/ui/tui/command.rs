@@ -25,13 +25,14 @@ Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, v to select text, and V to select lines.
 In Normal mode, use : for commands.
-Scroll over Vim keys to see more. Click [x] to hide it and Keys to reopen it.
-Use Ctrl+[ and Ctrl+] to switch tabs.
-If your terminal sends Ctrl+[ as Esc, click the tab or enter tab NUMBER.
+Scroll over Hotkeys (Vim-like) for more. Click [x] to hide it and [ Hotkeys ] to reopen it.
+Use Ctrl+P for the previous tab and Ctrl+N for the next. Ctrl+] also moves to the next tab.
+In Normal mode, cuts and yanks use the same paste buffer.
 Use hjkl, w/b/e, 0/$ and gg/G to move.
-Use o/O to open a line below/above, or A to append at the end of the line.
-Use x/dw to delete a character/word, D to delete to the end of a line, and dd to delete a line.
-Yank with yy/yw/y$ and paste with p/P.
+Use O/o to insert a line before/after the current line, or A to append at line end.
+Use dw to cut up to the next word, including intervening spaces.
+Use d$ to cut to line end and dd to cut the current line.
+Yank with yy/yw/y$. Use p/P to paste after/before the cursor or below/above for whole lines.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
 Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";
 

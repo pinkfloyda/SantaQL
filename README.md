@@ -4,9 +4,9 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 ## Get the CLI
 
-**v0.0.2**
+**v0.0.3**
 
-Download the [v0.0.2 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2/santaql-0.0.2-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.3 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3/santaql-0.0.3-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.3). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
 
 ### Direct install with curl
 
@@ -15,7 +15,7 @@ On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, 
 ```sh
 (
   set -eu
-  version=0.0.2
+  version=0.0.3
   package="santaql-${version}-macos-arm64"
   release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
   install_dir="${SANTAQL_INSTALL_DIR:-$HOME/.local/bin}"
@@ -36,7 +36,7 @@ Add `~/.local/bin` to your `PATH` to run `santaql` by name. To install elsewhere
 
 ### Direct Linux download with wget
 
-The v0.0.2 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Download the standalone executable and check its SHA-256 checksum before running it.
+The v0.0.3 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Download the standalone executable and check its SHA-256 checksum before running it.
 
 ```sh
 (
@@ -44,10 +44,10 @@ The v0.0.2 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Downloa
   case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64|arm64) arch=arm64 ;;
-    *) echo "SantaQL v0.0.2 has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
+    *) echo "SantaQL v0.0.3 has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
   esac
-  binary="santaql-0.0.2-linux-$arch"
-  release="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2"
+  binary="santaql-0.0.3-linux-$arch"
+  release="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3"
   wget -O "$binary" "$release/$binary"
   wget -O "$binary.sha256" "$release/$binary.sha256"
   sha256sum -c "$binary.sha256"
@@ -56,7 +56,7 @@ The v0.0.2 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Downloa
 )
 ```
 
-Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2) also include the hotel and NYC flights samples.
+Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.3) also include the hotel and NYC flights samples.
 
 ### Homebrew
 
@@ -74,7 +74,7 @@ For an existing Homebrew installation, run `brew update && brew upgrade pinkfloy
 With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
 
 ```sh
-cargo install santaql --version 0.0.2 --locked
+cargo install santaql --version 0.0.3 --locked
 ```
 
 Build from a checkout with a Rust toolchain and a C++ compiler.
@@ -100,7 +100,7 @@ In the terminal, results are green and plans and schemas are blue. Pipes and fil
 
 ### Interactive workspace
 
-Run `santaql` in a terminal, or use `./santaql` from the extracted archive. With a build from the current checkout, pass one data directory or file to load it at startup.
+Run `santaql` in a terminal, or use `./santaql` from the extracted archive. Pass one data directory or file to load it at startup.
 
 ```sh
 ./target/release/santaql examples/travel/hotels/quickstart/data
@@ -138,9 +138,9 @@ The query returns EWR (120,835), JFK (111,279), and LGA (104,662). The hotel exa
 Type `.`, `{`, or `|` for suggestions. Use Tab to cycle and Enter to accept.
 Press `i` to enter Insert mode. Esc returns to Normal mode after closing any suggestion popup. Enter `quit` at the command prompt to exit.
 
-In a build from the current checkout, click **Query** or press Ctrl+R to run the draft. Shift+Tab cycles through the draft, output, and command prompt. Ctrl+T opens a tab and Ctrl+C closes the active tab. Use Ctrl+[ and Ctrl+] to switch tabs.
-Each new tab opens with a **Vim keys** panel in the draft’s lower-right corner. It covers movement, editing, and Visual mode with `v` for characters and Shift+V for lines. Scroll over the panel to see more commands. Click **[x]** to hide it or **Keys** to reopen it.
-If your terminal sends Ctrl+[ as Esc, click the tab title or enter `tab NUMBER` to switch.
+In a terminal, click **Query** or press Ctrl+R to run the draft. Shift+Tab cycles through the draft, output, and command prompt. Ctrl+T opens a tab and Ctrl+C closes the active tab. Use Ctrl+P for the previous tab and Ctrl+N for the next. Ctrl+] also moves to the next tab.
+Each new tab opens with a **Hotkeys (Vim-like)** panel in the draft’s lower-right corner. It covers movement, editing, and Visual mode with `v` for characters and Shift+V for lines. Scroll over the panel to see more commands. Click **[x]** to hide it or **[ Hotkeys ]** to reopen it.
+In Normal mode, cuts and yanks use the same paste buffer. Use `d$` to cut to the end of the line or `dw` to cut up to the next word, including intervening spaces. Use `p` and `P` to paste after or before the cursor. Whole lines paste below or above the current line.
 
 - Enter `clear` or press Ctrl+L to clear the current output pane.
 - Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.
@@ -149,6 +149,11 @@ If your terminal sends Ctrl+[ as Esc, click the tab title or enter `tab NUMBER` 
 Tabs have separate drafts and results and share the loaded catalog.
 Press Tab after `load` to complete a folder or data file, or after `schema` to complete a loaded table name.
 If several names match, use Tab or the arrow keys to select one, then press Enter to insert it.
+
+### Run over SSH
+
+Use a remote terminal with a pseudo-terminal allocated. For example, run `ssh -t user@host 'santaql /path/to/data'`. Ctrl+P and Ctrl+N switch tabs using standard control keys. Use `ssh -T` with a batch query to capture plain JSON.
+
 
 ## Pick the fields you want
 
@@ -303,6 +308,7 @@ Booking
 ## Reference and examples
 
 - [Language reference](docs/reference.html) covers the data model and syntax with runnable hotel examples. Open the HTML in a browser for the section navigation.
+- [TUI and website UX](docs/UX.md) records the agreed behavior for contributors working on either interface.
 - [Travel examples](examples/travel/README.md) cover airline itineraries, NYC flight delays, and hotel cancellations.
 - [Shopify examples](examples/shopify/README.md) cover fulfillment, stockouts, and demand forecasts.
 

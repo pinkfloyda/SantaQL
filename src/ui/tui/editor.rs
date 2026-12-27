@@ -3,7 +3,7 @@ use edtui::{
     EditorEventHandler, EditorMode, EditorState, Index2, RowIndex,
     actions::{
         Chainable, CopySelection, DeleteChar, DeleteCharForward, InsertChar, MoveToEndOfLine,
-        MoveWordForwardToEndOfWord, SwitchMode,
+        MoveWordForwardToEndOfWord, SwitchMode, delete::DeleteToEndOfLine,
     },
     events::{KeyEventHandler, KeyEventRegister, KeyInput},
 };
@@ -22,6 +22,10 @@ pub(super) struct Editor {
 impl Editor {
     pub fn new() -> Self {
         let mut keys = KeyEventHandler::vim_mode();
+        keys.insert(
+            KeyEventRegister::n(vec![KeyInput::new('d'), KeyInput::new('$')]),
+            DeleteToEndOfLine,
+        );
         keys.insert(
             KeyEventRegister::n(vec![KeyInput::new('y'), KeyInput::new('w')]),
             SwitchMode(EditorMode::Visual)
@@ -243,5 +247,38 @@ mod tests {
             press(&mut editor, &catalog, KeyCode::Char(ch));
         }
         assert_eq!(editor.text(), "Hotel {\n  name\n  name\n}");
+    }
+
+    #[test]
+    fn delete_motions_cut_into_the_paste_buffer() {
+        let catalog = Catalog::new();
+        let mut editor = Editor::new();
+        editor.open(&catalog);
+        editor.paste("alpha   beta gamma\nnext");
+        press(&mut editor, &catalog, KeyCode::Esc);
+        for ch in "gg0dw".chars() {
+            press(&mut editor, &catalog, KeyCode::Char(ch));
+        }
+        assert_eq!(editor.text(), "beta gamma\nnext");
+        editor.key(
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+            &catalog,
+        );
+        assert_eq!(editor.text(), "alpha   beta gamma\nnext");
+
+        for ch in "0wwd$".chars() {
+            press(&mut editor, &catalog, KeyCode::Char(ch));
+        }
+        assert_eq!(editor.text(), "alpha   beta \nnext");
+        press(&mut editor, &catalog, KeyCode::Char('p'));
+        assert_eq!(editor.text(), "alpha   beta gamma\nnext");
+
+        let mut empty = Editor::new();
+        empty.open(&catalog);
+        press(&mut empty, &catalog, KeyCode::Esc);
+        for ch in "d$".chars() {
+            press(&mut empty, &catalog, KeyCode::Char(ch));
+        }
+        assert_eq!(empty.text(), "");
     }
 }

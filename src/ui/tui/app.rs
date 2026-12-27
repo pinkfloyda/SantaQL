@@ -304,6 +304,15 @@ impl App {
     fn key(&mut self, key: KeyEvent, areas: &Areas) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let normal_draft = self.draft_is_normal();
+        if self.editing()
+            && let Some(action) = tab_shortcut(key)
+        {
+            self.tab_action(action);
+            if normal_draft && let Some(tab) = self.tabs.current_mut() {
+                tab.editor.enter_normal();
+            }
+            return;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => self.close_current(),
             KeyCode::Char('l') if ctrl => self.clear(),
@@ -322,19 +331,6 @@ impl App {
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.set_focus(Focus::Command);
-            }
-            // The legacy Ctrl+] byte is also reported as Ctrl+5 by Crossterm.
-            KeyCode::Char(bracket @ ('[' | ']' | '5'))
-                if key.modifiers == KeyModifiers::CONTROL && self.editing() =>
-            {
-                self.tab_action(if bracket == '[' {
-                    TabAction::Previous
-                } else {
-                    TabAction::Next
-                });
-                if normal_draft && let Some(tab) = self.tabs.current_mut() {
-                    tab.editor.enter_normal();
-                }
             }
             _ => match self.focus {
                 Focus::Command if key.code == KeyCode::Enter => {
@@ -614,6 +610,18 @@ impl App {
     }
 }
 
+fn tab_shortcut(key: KeyEvent) -> Option<TabAction> {
+    if key.modifiers != KeyModifiers::CONTROL {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('p') => Some(TabAction::Previous),
+        // Crossterm also reports the legacy Ctrl+] byte as Ctrl+5.
+        KeyCode::Char('n' | ']' | '5') => Some(TabAction::Next),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn control_brackets_switch_tabs_and_plain_brackets_stay_in_the_editor() {
+    fn control_p_and_n_switch_tabs_and_angle_shortcuts_are_inactive() {
         let mut app = App::new().unwrap();
         app.open_editor();
         let areas = Areas::default();
@@ -641,11 +649,11 @@ mod tests {
             );
         };
 
-        for ch in ['[', '+', ']'] {
+        for ch in ['<', '+', '>'] {
             press(&mut app, KeyCode::Char(ch));
         }
         assert_eq!(app.tabs.items.len(), 1);
-        assert_eq!(app.tabs.current().unwrap().editor.text(), "[+]");
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "<+>");
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('+'));
@@ -657,18 +665,23 @@ mod tests {
         press(&mut app, KeyCode::F(8));
         press(&mut app, KeyCode::Esc);
 
-        press(&mut app, KeyCode::Char('['));
+        press(&mut app, KeyCode::Char('<'));
+        control(&mut app, '<');
         assert_eq!(app.tabs.current().unwrap().id, 2);
-        control(&mut app, '[');
+        control(&mut app, 'p');
         assert!(app.draft_is_normal());
         assert_eq!(app.tabs.current().unwrap().id, 1);
-        assert_eq!(app.tabs.current().unwrap().editor.text(), "[+]");
-        control(&mut app, '[');
-        assert_eq!(app.tabs.current().unwrap().id, 2);
-        control(&mut app, ']');
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "<+>");
+        control(&mut app, '>');
         assert_eq!(app.tabs.current().unwrap().id, 1);
-        control(&mut app, '5');
+        control(&mut app, 'n');
         assert_eq!(app.tabs.current().unwrap().id, 2);
+        control(&mut app, 'n');
+        assert_eq!(app.tabs.current().unwrap().id, 1);
+        control(&mut app, 'p');
+        assert_eq!(app.tabs.current().unwrap().id, 2);
+        control(&mut app, '5');
+        assert_eq!(app.tabs.current().unwrap().id, 1);
     }
 
     #[test]

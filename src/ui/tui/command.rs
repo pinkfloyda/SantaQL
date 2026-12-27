@@ -25,6 +25,7 @@ Click [+] or press Ctrl+T for a new tab. Click [x] or press F9 to close a tab.
 Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, and : for commands.
+Click [x] at the bottom-right of the draft to hide its key hint.
 In Normal mode, [ and ] cycle through tabs and + opens a new tab.
 Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.

@@ -4,6 +4,7 @@ pub(super) struct Tab {
     pub id: usize,
     pub editor: Editor,
     pub panel: Panel,
+    pub show_draft_hint: bool,
 }
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ impl Tabs {
             id: self.next_id,
             editor: Editor::new(),
             panel: Panel::draft(),
+            show_draft_hint: true,
         });
     }
 

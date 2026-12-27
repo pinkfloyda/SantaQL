@@ -5,7 +5,7 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Text as WidgetText},
+    text::{Line, Span, Text as WidgetText},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
 
@@ -15,6 +15,8 @@ use super::{
 };
 
 const QUERY_BUTTON: &str = "[ Query ]";
+const CLOSE_BUTTON: &str = "[x]";
+const DRAFT_HINT: &str = " i Insert   Esc Normal mode ";
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
 const BRAND_GREEN: Color = Color::Rgb(160, 223, 179);
 const BRAND_BACKGROUND: Color = Color::Rgb(17, 28, 23);
@@ -43,6 +45,7 @@ pub(super) struct Areas {
     pub output: Rect,
     pub command: Rect,
     pub query_button: Rect,
+    draft_hint: Rect,
     status: Rect,
     keys: Rect,
 }
@@ -103,6 +106,20 @@ impl Areas {
         } else {
             Rect::ZERO
         };
+        let hint_width = (DRAFT_HINT.len() + CLOSE_BUTTON.len()) as u16;
+        let draft_hint = if editor.height >= 3
+            && editor.width >= hint_width + 2
+            && app.tabs.current().is_some_and(|tab| tab.show_draft_hint)
+        {
+            Rect::new(
+                editor.right() - hint_width - 1,
+                editor.bottom() - 1,
+                hint_width,
+                1,
+            )
+        } else {
+            Rect::ZERO
+        };
         Self {
             header,
             tab_bar,
@@ -111,6 +128,7 @@ impl Areas {
             output,
             command,
             query_button,
+            draft_hint,
             status,
             keys,
         }
@@ -121,6 +139,11 @@ impl Areas {
             .iter()
             .find(|tab| tab.area.contains(point))
             .map(|tab| tab.action)
+    }
+
+    pub fn closes_draft_hint(&self, point: Position) -> bool {
+        self.draft_hint.contains(point)
+            && point.x >= self.draft_hint.right() - CLOSE_BUTTON.len() as u16
     }
 }
 
@@ -250,6 +273,13 @@ impl View {
         frame.render_widget(
             Paragraph::new(QUERY_BUTTON).style(query_style),
             areas.query_button,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(DRAFT_HINT, Style::new().dim()),
+                Span::styled(CLOSE_BUTTON, Style::new().bold().reversed()),
+            ])),
+            areas.draft_hint,
         );
         frame.render_widget(
             Paragraph::new(display_text(&app.status())).style(self.style(Color::Yellow)),
@@ -397,16 +427,8 @@ impl View {
             EditorMode::Search => "SEARCH",
         };
         let block = self.block(format!(" Draft · {mode} "), focused);
-        let mut inner = block.inner(area);
+        let inner = block.inner(area);
         frame.render_widget(block, area);
-        if inner.height > 1 {
-            frame.render_widget(
-                Paragraph::new("i Insert   Esc Normal mode").style(Style::new().dim()),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-            inner.y += 1;
-            inner.height -= 1;
-        }
         let mut theme = EditorTheme::default()
             .base(Style::default())
             .line_numbers_style(Style::new().dim())

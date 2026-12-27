@@ -393,6 +393,13 @@ impl App {
             }
             return;
         }
+        if left_click
+            && areas.closes_draft_hint(point)
+            && let Some(tab) = self.tabs.current_mut()
+        {
+            tab.show_draft_hint = false;
+            return;
+        }
         if left_click && areas.command.contains(point) {
             self.set_focus(Focus::Command);
             return;

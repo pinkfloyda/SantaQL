@@ -409,6 +409,15 @@ impl App {
             return;
         }
         if areas.draft_hint.contains(point) {
+            if let Some(tab) = self.tabs.current_mut() {
+                let limit = areas.draft_hint_scroll_limit();
+                let offset = tab.draft_hint_offset.min(limit);
+                tab.draft_hint_offset = match mouse.kind {
+                    MouseEventKind::ScrollUp => offset.saturating_sub(1),
+                    MouseEventKind::ScrollDown => offset.saturating_add(1).min(limit),
+                    _ => offset,
+                };
+            }
             return;
         }
         if left_click && areas.command.contains(point) {

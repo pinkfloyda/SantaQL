@@ -3,7 +3,7 @@ use edtui::{
     EditorEventHandler, EditorMode, EditorState, Index2, RowIndex,
     actions::{
         Chainable, CopySelection, DeleteChar, DeleteCharForward, InsertChar, MoveToEndOfLine,
-        MoveToFirst, MoveWordForwardToEndOfWord, SwitchMode,
+        MoveWordForwardToEndOfWord, SwitchMode,
     },
     events::{KeyEventHandler, KeyEventRegister, KeyInput},
 };
@@ -22,7 +22,6 @@ pub(super) struct Editor {
 impl Editor {
     pub fn new() -> Self {
         let mut keys = KeyEventHandler::vim_mode();
-        keys.insert(KeyEventRegister::n(vec![KeyInput::new('^')]), MoveToFirst());
         keys.insert(
             KeyEventRegister::n(vec![KeyInput::new('y'), KeyInput::new('w')]),
             SwitchMode(EditorMode::Visual)
@@ -240,7 +239,7 @@ mod tests {
         editor.paste("Hotel {\r\n  name\r\n}");
         assert_eq!(editor.text(), "Hotel {\n  name\n}");
         press(&mut editor, &catalog, KeyCode::Esc);
-        for ch in "ggjjk^yyp".chars() {
+        for ch in "ggjjk0yyp".chars() {
             press(&mut editor, &catalog, KeyCode::Char(ch));
         }
         assert_eq!(editor.text(), "Hotel {\n  name\n  name\n}");

@@ -139,7 +139,7 @@ Type `.`, `{`, or `|` for suggestions. Use Tab to cycle and Enter to accept.
 Press `i` to enter Insert mode. Esc returns to Normal mode after closing any suggestion popup. Enter `quit` at the command prompt to exit.
 
 In a build from the current checkout, click **Query** or press Ctrl+R to run the draft. Shift+Tab cycles through the draft, output, and command prompt. Ctrl+T opens a tab and Ctrl+C closes the active tab. Use Ctrl+[ and Ctrl+] to switch tabs.
-Each new tab opens with a **Vim keys** panel in the draft’s lower-right corner. Click the panel’s **[x]** to hide it for that tab, or **Keys** to reopen it.
+Each new tab opens with a **Vim keys** panel in the draft’s lower-right corner. It covers movement, editing, and Visual mode with `v` for characters and Shift+V for lines. Scroll over the panel to see more commands. Click **[x]** to hide it or **Keys** to reopen it.
 If your terminal sends Ctrl+[ as Esc, click the tab title or enter `tab NUMBER` to switch.
 
 - Enter `clear` or press Ctrl+L to clear the current output pane.

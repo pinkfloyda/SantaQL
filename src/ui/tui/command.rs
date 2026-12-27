@@ -23,11 +23,15 @@ Click Query or press Ctrl+R to run the draft. Shift+Tab cycles focus.
 Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+C to close it.
 Press Tab after load or schema for paths or table names.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
-In the draft, use i to insert, Esc for Normal mode, and : for commands.
-Click [x] on Vim keys to hide the panel. Click Keys to reopen it.
+In the draft, use i to insert, Esc for Normal mode, v to select text, and V to select lines.
+In Normal mode, use : for commands.
+Scroll over Vim keys to see more. Click [x] to hide it and Keys to reopen it.
 Use Ctrl+[ and Ctrl+] to switch tabs.
 If your terminal sends Ctrl+[ as Esc, click the tab or enter tab NUMBER.
-Use hjkl, w/b/e, 0/^/$ and gg/G to move. Yank with yy/yw/y$ and paste with p/P.
+Use hjkl, w/b/e, 0/$ and gg/G to move.
+Use o/O to open a line below/above, or A to append at the end of the line.
+Use x/dw to delete a character/word, D to delete to the end of a line, and dd to delete a line.
+Yank with yy/yw/y$ and paste with p/P.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
 Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";
 

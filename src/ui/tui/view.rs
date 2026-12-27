@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     symbols::border,
-    text::{Line, Span, Text as WidgetText},
+    text::{Line, Text as WidgetText},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
 
@@ -18,8 +18,22 @@ use super::{
 const QUERY_BUTTON: &str = "[ Query ]";
 const CLOSE_BUTTON: &str = "[x]";
 const DRAFT_KEYS_BUTTON: &str = "[ Keys ]";
-const DRAFT_HINT_WIDTH: u16 = 30;
-const DRAFT_HINT_HEIGHT: u16 = 7;
+const DRAFT_HINT_WIDTH: u16 = 42;
+const VIM_KEYS: [(&str, &str); 13] = [
+    ("i / Esc", "Insert / Normal mode"),
+    ("v / V", "Select characters / lines"),
+    ("h j k l", "Left / down / up / right"),
+    ("w b e", "Next word / back / word end"),
+    ("0 / $", "Line start / end"),
+    ("gg / G", "First / last line"),
+    ("O / o", "New line above / below"),
+    ("A", "Append at end of line"),
+    ("x / dw", "Delete character / word"),
+    ("D / dd", "Delete to end / whole line"),
+    ("yw / yy", "Yank word / line"),
+    ("p / P", "Paste after / before"),
+    ("u", "Undo"),
+];
 const WORDMARK: &str = concat!("{SantaQL}  v", env!("CARGO_PKG_VERSION"));
 const BRAND_GREEN: Color = Color::Rgb(160, 223, 179);
 const BRAND_BACKGROUND: Color = Color::Rgb(17, 28, 23);
@@ -94,7 +108,7 @@ impl Areas {
         let button_width = QUERY_BUTTON.len() as u16;
         let inset = u16::from(header_height > 1);
         let query_button = if app.editing() {
-            let title_width = Line::from(" Draft · NORMAL ").width() as u16;
+            let title_width = Line::from(" Draft · VISUAL LINE ").width() as u16;
             if editor.height >= 3 && editor.width >= title_width + button_width + 3 {
                 Rect::new(editor.right() - button_width - 1, editor.y, button_width, 1)
             } else {
@@ -110,7 +124,8 @@ impl Areas {
         } else {
             Rect::ZERO
         };
-        let (draft_hint, draft_hint_button) = if editor.height >= DRAFT_HINT_HEIGHT + 4
+        let hint_height = (VIM_KEYS.len() as u16 + 2).min(editor.height.saturating_sub(5));
+        let (draft_hint, draft_hint_button) = if hint_height >= 4
             && editor.width >= DRAFT_HINT_WIDTH + 2
             && let Some(tab) = app.tabs.current()
         {
@@ -119,9 +134,9 @@ impl Areas {
             if tab.show_draft_hint {
                 let hint = Rect::new(
                     right - DRAFT_HINT_WIDTH,
-                    bottom - DRAFT_HINT_HEIGHT,
+                    bottom - hint_height,
                     DRAFT_HINT_WIDTH,
-                    DRAFT_HINT_HEIGHT,
+                    hint_height,
                 );
                 let width = CLOSE_BUTTON.len() as u16;
                 let close = Rect::new(hint.right() - width - 1, hint.y, width, 1);
@@ -156,6 +171,12 @@ impl Areas {
             .iter()
             .find(|tab| tab.area.contains(point))
             .map(|tab| tab.action)
+    }
+
+    pub fn draft_hint_scroll_limit(&self) -> usize {
+        VIM_KEYS
+            .len()
+            .saturating_sub(usize::from(self.draft_hint.height.saturating_sub(2)))
     }
 }
 
@@ -256,19 +277,23 @@ impl View {
         let mut brand = Style::new().bold();
         let mut draft_hint_style = Style::new();
         if color {
+            let term = env::var("TERM").unwrap_or_default();
             let truecolor = env::var("COLORTERM").is_ok_and(|value| {
                 value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
-            }) || env::var("TERM").is_ok_and(|value| value.ends_with("-direct"));
+            }) || term.ends_with("-direct");
             brand = if truecolor {
                 brand.fg(BRAND_GREEN).bg(BRAND_BACKGROUND)
             } else {
                 brand.fg(Color::Green)
             };
-            draft_hint_style = if truecolor {
-                draft_hint_style.fg(BRAND_BACKGROUND).bg(BRAND_GREEN)
+            let focus_background = if truecolor {
+                Color::Rgb(22, 83, 91)
+            } else if term.ends_with("-256color") {
+                Color::Indexed(23)
             } else {
-                draft_hint_style.fg(Color::Black).bg(Color::LightGreen)
+                Color::Cyan
             };
+            draft_hint_style = draft_hint_style.fg(Color::White).bg(focus_background);
         }
         Self {
             color,
@@ -294,7 +319,7 @@ impl View {
             Paragraph::new(QUERY_BUTTON).style(query_style),
             areas.query_button,
         );
-        self.draft_hint(frame, &areas);
+        self.draft_hint(frame, &areas, app);
         frame.render_widget(
             Paragraph::new(display_text(&app.status())).style(self.style(Color::Yellow)),
             areas.status,
@@ -425,25 +450,26 @@ impl View {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn draft_hint(&self, frame: &mut Frame, areas: &Areas) {
+    fn draft_hint(&self, frame: &mut Frame, areas: &Areas, app: &App) {
         let (button, button_style) = if areas.draft_hint.is_empty() {
             (DRAFT_KEYS_BUTTON, self.brand.reversed())
         } else {
-            let keys = [
-                ("h j k l", "Left/down/up/right"),
-                ("w b e", "Next/back/word end"),
-                ("0 ^ $", "Line start/text/end"),
-                ("gg G", "First/last line"),
-                ("i Esc", "Insert/Normal mode"),
-            ];
-            let lines: Vec<_> = keys
-                .into_iter()
-                .map(|(key, action)| {
-                    Line::from(vec![
-                        Span::styled(format!(" {key:<8}"), Style::new().bold()),
-                        Span::raw(action),
-                    ])
-                })
+            let count = usize::from(areas.draft_hint.height - 2);
+            let offset = app
+                .tabs
+                .current()
+                .map_or(0, |tab| tab.draft_hint_offset)
+                .min(areas.draft_hint_scroll_limit());
+            let title = if count < VIM_KEYS.len() {
+                format!(" Vim keys · scroll {}/{} ", offset + 1, VIM_KEYS.len())
+            } else {
+                " Vim keys ".to_owned()
+            };
+            let lines: Vec<_> = VIM_KEYS
+                .iter()
+                .skip(offset)
+                .take(count)
+                .map(|(key, action)| Line::from(format!(" {key:<8} {action}")))
                 .collect();
             frame.render_widget(Clear, areas.draft_hint);
             frame.render_widget(
@@ -454,7 +480,7 @@ impl View {
                             bottom_left: "┴",
                             ..border::PLAIN
                         })
-                        .title(Line::styled(" Vim keys ", Style::new().bold()))
+                        .title(title)
                         .style(self.draft_hint_style),
                 ),
                 areas.draft_hint,
@@ -480,6 +506,15 @@ impl View {
         let mode = match editor.state.mode {
             EditorMode::Normal => "NORMAL",
             EditorMode::Insert => "INSERT",
+            EditorMode::Visual
+                if editor
+                    .state
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.line_mode) =>
+            {
+                "VISUAL LINE"
+            }
             EditorMode::Visual => "VISUAL",
             EditorMode::Search => "SEARCH",
         };

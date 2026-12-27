@@ -200,6 +200,7 @@ fn tab_controls(area: Rect, app: &App) -> Vec<TabControl> {
 pub(super) struct View {
     color: bool,
     ascii: bool,
+    brand: Style,
 }
 
 impl View {
@@ -209,9 +210,22 @@ impl View {
             .filter_map(env::var_os)
             .find(|value| !value.is_empty());
         let ascii = locale.is_some_and(|value| value == "C" || value == "POSIX");
+        let color = env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        let mut brand = Style::new().bold();
+        if color {
+            let truecolor = env::var("COLORTERM").is_ok_and(|value| {
+                value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+            }) || env::var("TERM").is_ok_and(|value| value.ends_with("-direct"));
+            brand = if truecolor {
+                brand.fg(BRAND_GREEN).bg(BRAND_BACKGROUND)
+            } else {
+                brand.fg(Color::Green)
+            };
+        }
         Self {
-            color: env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            color,
             ascii,
+            brand,
         }
     }
 
@@ -266,12 +280,7 @@ impl View {
                 WORDMARK.to_owned(),
             )
         };
-        let brand = if self.color {
-            Style::new().fg(BRAND_GREEN).bg(BRAND_BACKGROUND).bold()
-        } else {
-            Style::new().bold()
-        };
-        frame.render_widget(Paragraph::new(text).style(brand), label_area);
+        frame.render_widget(Paragraph::new(text).style(self.brand), label_area);
         if label_area.width >= 30 {
             frame.render_widget(
                 Paragraph::new(app.table_count()).right_aligned(),
@@ -286,7 +295,7 @@ impl View {
         let query_style = if app.editing() && app.active() {
             Style::new().dim()
         } else {
-            brand.reversed()
+            self.brand.reversed()
         };
         frame.render_widget(
             Paragraph::new(QUERY_BUTTON).style(query_style),

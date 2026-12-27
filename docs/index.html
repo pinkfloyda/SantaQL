@@ -55,10 +55,6 @@
   .terminal-shot { display: block; overflow: hidden; margin-top: 1.15rem; background: #101c17;
                    border: 1px solid var(--line); border-radius: .65rem; }
   .terminal-shot img { display: block; width: 100%; height: auto; }
-  .features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
-              gap: .9rem 1.4rem; margin: 1.3rem 0 0; }
-  .features dt { font-weight: 700; }
-  .features dd { margin: .3rem 0 0; color: var(--muted); }
   .section-intro { max-width: 65ch; color: var(--muted); }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
@@ -74,7 +70,7 @@
   @media (max-width: 34rem) {
     .frame { width: calc(100% - 2rem); }
     header .frame { flex-wrap: wrap; }
-    .grid, .features { grid-template-columns: minmax(0, 1fr); }
+    .grid { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
@@ -104,27 +100,13 @@
 
   <section class="workspace" id="workspace" aria-labelledby="workspace-heading">
     <h2 id="workspace-heading">Terminal workspace</h2>
-    <p class="section-intro">Run <code>santaql</code> with no arguments to open the workspace. Load files, write a query in a tab, then run it with F5 or the Query button.</p>
+    <p class="section-intro">Run <code>santaql</code> to open the workspace and draft SantaQL queries in a Vim-like editor. Press F5 to see the JSON results beside your draft.</p>
     <figure>
       <a class="terminal-shot" href="assets/santaql-workspace.png" aria-label="Open the full-size terminal screenshot">
-        <img src="assets/santaql-workspace.png" width="1704" height="796" alt="SantaQL with two query tabs, a hotel query on the left, and two JSON result rows on the right">
+        <img src="assets/santaql-workspace.png" width="1704" height="558" alt="A hotel query in SantaQL’s Vim-like draft editor on the left and its two JSON result rows on the right">
       </a>
       <figcaption>SantaQL v0.0.2 querying the sample hotels and their room categories. <a href="assets/santaql-workspace.png">View full size</a></figcaption>
     </figure>
-    <dl class="features">
-      <div>
-        <dt>Load and inspect</dt>
-        <dd>Register files or folders with <code>load</code>. Use <code>catalog</code> for source paths and <code>schema</code> for fields and types.</dd>
-      </div>
-      <div>
-        <dt>Write with completion</dt>
-        <dd>Use Vim-style keys in the editor. Get suggestions for tables, nested fields, and pipeline stages as you type.</dd>
-      </div>
-      <div>
-        <dt>Keep queries in tabs</dt>
-        <dd>Each tab keeps its own draft and results. All tabs share the catalog. Use Up and Down to recall commands at the prompt.</dd>
-      </div>
-    </dl>
     <p><a href="reference.html#start">Download sample data</a> · <a href="reference.html#cli">Workspace quickstart</a></p>
   </section>
 

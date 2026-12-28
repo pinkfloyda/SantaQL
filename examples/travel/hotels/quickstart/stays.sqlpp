@@ -1,12 +1,21 @@
-SELECT h.name,
-    (SELECT r.kind,
-        (SELECT b.id, b.nights, b.nights * r.nightly AS cost
-         FROM Booking AS b
-         WHERE b.hotelId = h.id
-           AND b.kind = r.kind
-           AND b.confirmed
-         ORDER BY b.id) AS stays
-     FROM h.rooms AS r AT room_pos
-     ORDER BY room_pos) AS rooms
+SELECT
+    h.name,
+    (
+        SELECT
+            r.kind,
+            (
+                SELECT
+                    b.id,
+                    b.nights,
+                    b.nights * r.nightly AS cost
+                FROM Booking AS b
+                WHERE b.hotelId = h.id
+                    AND b.kind = r.kind
+                    AND b.confirmed
+                ORDER BY b.id
+            ) AS stays
+        FROM h.rooms AS r AT room_pos
+        ORDER BY room_pos
+    ) AS rooms
 FROM Hotel AS h
 ORDER BY h.name;

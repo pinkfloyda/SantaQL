@@ -1,15 +1,31 @@
 WITH Monthly AS (
-    SELECT hotel, year, month,
-        count(*) AS bookings, sum(h.is_canceled) AS canceled
+    SELECT
+        hotel,
+        year,
+        month,
+        count(*) AS bookings,
+        sum(h.is_canceled) AS canceled
     FROM Hotels AS h
-    GROUP BY h.hotel AS hotel, h.arrival_date_year AS year,
+    GROUP BY
+        h.hotel AS hotel,
+        h.arrival_date_year AS year,
         h.arrival_date_month AS month
 )
-SELECT name AS hotel,
-    (SELECT m.year, m.month, m.bookings, m.canceled
-     FROM Monthly AS m
-     WHERE m.hotel = name
-     ORDER BY m.canceled DESC, m.year, m.month
-     LIMIT 3) AS topMonths
-FROM (SELECT DISTINCT VALUE m.hotel FROM Monthly AS m) AS name
+SELECT
+    name AS hotel,
+    (
+        SELECT
+            m.year,
+            m.month,
+            m.bookings,
+            m.canceled
+        FROM Monthly AS m
+        WHERE m.hotel = name
+        ORDER BY m.canceled DESC, m.year, m.month
+        LIMIT 3
+    ) AS topMonths
+FROM (
+    SELECT DISTINCT VALUE m.hotel
+    FROM Monthly AS m
+) AS name
 ORDER BY name;

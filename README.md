@@ -36,7 +36,7 @@ Add `~/.local/bin` to your `PATH` to run `santaql` by name. To install elsewhere
 
 ### Direct Linux download with wget
 
-The v0.0.3 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Download the standalone executable and check its SHA-256 checksum before running it.
+The v0.0.2 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. The v0.0.3 source package is available through Cargo on Linux. Download the standalone executable and check its SHA-256 checksum before running it.
 
 ```sh
 (
@@ -44,10 +44,10 @@ The v0.0.3 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Downloa
   case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64|arm64) arch=arm64 ;;
-    *) echo "SantaQL v0.0.3 has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
+    *) echo "SantaQL v0.0.2 has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
   esac
-  binary="santaql-0.0.3-linux-$arch"
-  release="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.3"
+  binary="santaql-0.0.2-linux-$arch"
+  release="https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.2"
   wget -O "$binary" "$release/$binary"
   wget -O "$binary.sha256" "$release/$binary.sha256"
   sha256sum -c "$binary.sha256"
@@ -56,7 +56,7 @@ The v0.0.3 Linux binaries bundle DuckDB and were tested on Ubuntu 22.04. Downloa
 )
 ```
 
-Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.3) also include the hotel and NYC flights samples.
+Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.2) also include the hotel and NYC flights samples.
 
 ### Homebrew
 

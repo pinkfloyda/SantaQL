@@ -1,20 +1,23 @@
 name: Linux release binaries
 
 on:
-  push:
-    branches:
-      - 'release/v*'
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag to build
         required: true
         default: v0.0.3
+      publish:
+        description: Attach the verified binaries to the existing GitHub release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: linux-release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -30,11 +33,13 @@ jobs:
           - runner: ubuntu-22.04-arm
             arch: arm64
     env:
-      RELEASE_REF: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ inputs.tag }}
       RUST_VERSION: '1.101.0'
     steps:
-      - name: Resolve the release tag
-        run: echo "RELEASE_TAG=${RELEASE_REF#release/}" >> "$GITHUB_ENV"
+      - name: Check the release tag
+        run: |
+          [[ "$RELEASE_TAG" == v* && "$RELEASE_TAG" != */* ]]
+          git check-ref-format "refs/tags/$RELEASE_TAG"
 
       - uses: actions/checkout@v6
         with:
@@ -126,3 +131,43 @@ jobs:
             dist/${{ steps.package.outputs.name }}.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: santaql-*-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish verified Linux assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        working-directory: dist
+        shell: bash
+        run: |
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          version="${RELEASE_TAG#v}"
+          pending=()
+          for arch in x86_64 arm64; do
+            binary="santaql-$version-linux-$arch"
+            sha256sum -c "$binary.sha256" "$binary.tar.gz.sha256"
+            for asset in "$binary" "$binary.sha256" "$binary.tar.gz" "$binary.tar.gz.sha256"; do
+              digest=$(sha256sum "$asset")
+              published=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")
+              if [[ -z "$published" ]]; then
+                pending+=("$asset")
+              elif [[ "$published" != "sha256:${digest%% *}" ]]; then
+                echo "The release already contains a different $asset" >&2
+                exit 1
+              fi
+            done
+          done
+          if (( ${#pending[@]} > 0 )); then
+            gh release upload "$RELEASE_TAG" "${pending[@]}" --repo "$GITHUB_REPOSITORY"
+          fi

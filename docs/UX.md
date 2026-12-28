@@ -43,6 +43,10 @@ For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`
 - Put Homebrew first for Apple Silicon macOS. Include the macOS archive and curl instructions, Linux x86-64 and ARM64 executables with checksums and wget instructions, and Cargo source installation. Check versioned links against the actual published release when updating installation copy. Mark checkout-only behavior as such.
 - Keep the homepage and reference usable on narrow screens. Let installation commands wrap visibly while keeping the original text copyable.
 
+## Optional Linux releases
+
+The Linux release workflow runs on manual dispatch for a chosen release tag. It builds and checks both Linux architectures and uploads the artifacts to the run. Select **publish** to attach the verified files to an existing GitHub release after both jobs succeed. Keep direct-install links pinned to a release with published binaries.
+
 ## Check a UX change
 
 Run the relevant tests and exercise the changed behavior in a terminal. Check both side-by-side and stacked layouts for panel changes. For keyboard changes, check Insert mode, Normal mode, and any terminal encoding the shortcut depends on. For browser changes, check desktop and mobile widths, local anchors, and any changed download links.

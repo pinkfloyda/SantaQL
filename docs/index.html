@@ -63,6 +63,7 @@
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
   .comparison-example + .comparison-example { margin-top: 2rem; }
+  .case-studies .grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
   .case-studies summary { color: var(--accent); cursor: pointer; }
   .case-studies details pre { margin-top: .65rem; }
   .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -404,6 +405,44 @@ States
 | order by location, sku</code></pre>
         </details>
         <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/shopify">Run the supply chain case study</a></p>
+      </article>
+      <article class="panel" id="research-affiliations">
+        <h3>Research affiliations</h3>
+        <p>Match authors’ institutions across three OpenAlex papers and five records from the Research Organization Registry.
+          <a href="https://help.openalex.org/data/authorships/">OpenAlex authorships</a> ·
+          <a href="https://ror.org/">ROR</a></p>
+        <ul>
+          <li>Read papers from nested JSON and look up institution names, cities, and countries in a CSV by ROR ID.</li>
+          <li>Return one row per paper, preserving author order and multiple institutions per author.</li>
+          <li>Keep empty affiliation lists and retain an affiliation when its registry lookup is missing.</li>
+        </ul>
+        <details>
+          <summary>View the affiliation query</summary>
+          <pre><code>Works {
+    id,
+    title,
+    authorships {
+        name: author.display_name,
+        institutions [i] {
+            openAlexName:
+                i.display_name,
+            ror: i.ror,
+            registry: collect(
+                Institutions
+                | filter
+                    ror == i.ror
+                {
+                    name,
+                    city,
+                    country,
+                }
+            )[0],
+        },
+    },
+}
+| order by title</code></pre>
+        </details>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/openalex">Run the research case study</a></p>
       </article>
     </div>
   </section>

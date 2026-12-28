@@ -1,0 +1,23 @@
+Works {
+    id,
+    title,
+    authorships {
+        name: author.display_name,
+        institutions [i] {
+            openAlexName:
+                i.display_name,
+            ror: i.ror,
+            registry: collect(
+                Institutions
+                | filter
+                    ror == i.ror
+                {
+                    name,
+                    city,
+                    country,
+                }
+            )[0],
+        },
+    },
+}
+| order by title

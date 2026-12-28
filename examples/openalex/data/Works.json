@@ -1,0 +1,168 @@
+[
+  {
+    "id": "https://openalex.org/W2626778328",
+    "title": "Attention Is All You Need",
+    "authorships": [
+      {
+        "author": {
+          "display_name": "Ashish Vaswani"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Noam Shazeer"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Niki Jitendra Parmar"
+        },
+        "institutions": [
+          {
+            "display_name": "University of Southern California",
+            "ror": "https://ror.org/03taz7m60"
+          },
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Jakob Uszkoreit"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Llion Jones"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Aidan N. Gomez"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          },
+          {
+            "display_name": "University of Toronto",
+            "ror": "https://ror.org/03dbr7087"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Łukasz Kaiser"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Illia Polosukhin"
+        },
+        "institutions": [
+          {
+            "display_name": "Google (United States)",
+            "ror": "https://ror.org/00njsd438"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "https://openalex.org/W2963341956",
+    "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+    "authorships": [
+      {
+        "author": {
+          "display_name": "Jacob Devlin"
+        },
+        "institutions": []
+      },
+      {
+        "author": {
+          "display_name": "Ming-Wei Chang"
+        },
+        "institutions": []
+      },
+      {
+        "author": {
+          "display_name": "Kenton Lee"
+        },
+        "institutions": []
+      },
+      {
+        "author": {
+          "display_name": "Kristina Toutanova"
+        },
+        "institutions": []
+      }
+    ]
+  },
+  {
+    "id": "https://openalex.org/W2270443308",
+    "title": "A Quick Introduction to Version Control with Git and GitHub",
+    "authorships": [
+      {
+        "author": {
+          "display_name": "John Blischak"
+        },
+        "institutions": [
+          {
+            "display_name": "University of Chicago",
+            "ror": "https://ror.org/024mw5h28"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Emily Davenport"
+        },
+        "institutions": [
+          {
+            "display_name": "Cornell University",
+            "ror": "https://ror.org/05bnh6r87"
+          }
+        ]
+      },
+      {
+        "author": {
+          "display_name": "Greg Wilson"
+        },
+        "institutions": []
+      }
+    ]
+  }
+]

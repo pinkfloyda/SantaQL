@@ -1,0 +1,16 @@
+Weather
+| filter origin == "JFK"
+    and month == 7
+    and visib is not null
+as Readings
+
+Flights
+| filter origin == "JFK"
+    and month == 7
+    and dep_delay is not null
+| join Readings [w] on time_hour == w.time_hour
+| group by w.visib < 3 as lowVisibility {
+    departures: count(),
+    meanDelayMinutes: avg(dep_delay),
+}
+| order by lowVisibility

@@ -1,11 +1,12 @@
 # Travel examples
 
-Run these examples from the repository root after building SantaQL. The included fixtures use about 1.2 MB and work offline.
+Run these examples from the repository root after building SantaQL. The included fixtures work offline.
 
 ```sh
 cargo build --locked
 ./target/debug/santaql --data examples/travel/airline/data examples/travel/airline/flight-details.santaql
 ./target/debug/santaql --data examples/travel/nycflights/data examples/travel/nycflights/route-delays.santaql
+./target/debug/santaql --data examples/travel/nycflights/data examples/travel/nycflights/departure-visibility.santaql
 ./target/debug/santaql --data examples/travel/hotels/data examples/travel/hotels/cancellations.santaql
 cargo test --locked --test travel
 ```
@@ -61,6 +62,13 @@ After loading the datasets, run the standalone SELECT in the query editor or thr
 
 [Destinations by airport](nycflights/destinations-by-airport.santaql) counts the same measured arrivals and uses `collect` to keep the three busiest destinations in an ordered List for each departure airport. The top destinations are ORD from EWR (5,828), LAX from JFK (11,159), and ATL from LGA (10,041). The rankings were checked against an independent count from the upstream CSV.
 
+[Departure visibility](nycflights/departure-visibility.santaql) joins July 2013 departures from JFK to weather by scheduled UTC hour, after selecting JFK in both inputs. It uses flights with a recorded departure delay and a matching visibility reading.
+
+| Recorded visibility | Departures | Mean departure delay |
+|---|---:|---:|
+| Below 3 miles | 196 | 12.73 min |
+| 3 miles or more | 9,616 | 23.99 min |
+
 ## Hotel cancellations
 
 [Cancellation months](hotels/cancellation-months.santaql) groups the published hotel booking records by scheduled arrival month and returns the three months with the most cancellations inside each hotel record. The [DuckDB SQL](hotels/cancellation-months.sql) and [AsterixDB SQL++](hotels/cancellation-months.sqlpp) queries return the same ordered lists.
@@ -95,14 +103,16 @@ Use `--plan` or `--sql` before the query file to inspect the compilation. The [t
 ## Data provenance and regeneration
 
 - **Airline.** The JSON files adapt the first 500 bookings from the September 2025 three-month demo and retain only their referenced tickets, legs, and flights. The preparation script drops booking timestamps, passenger fields and ticket numbers. Fare amounts and booking totals use integer hundredths of the source currency. The copy blocks are read as data. Run `python3 examples/travel/airline/prepare.py /path/to/demo-20250901-3m.sql.gz`. [Postgres Professional demo and download](https://postgrespro.com/community/demodb) · [MIT license notice](airline/LICENSE)
-- **NYC flights.** The Parquet file selects origin, destination, carrier, and arrival delay from the full CSV. Blank and `NA` delays become null. [nycflights13 documentation](https://nycflights13.tidyverse.org/reference/flights.html) · [CC0 package metadata](https://raw.githubusercontent.com/tidyverse/nycflights13/main/DESCRIPTION) · [Rdatasets CSV](https://vincentarelbundock.github.io/Rdatasets/csv/nycflights13/flights.csv)
+- **NYC flights.** The Parquet file selects origin, destination, carrier, arrival and departure delay, month, and scheduled hour from the full CSV. Blank and `NA` delays become null. [nycflights13 documentation](https://nycflights13.tidyverse.org/reference/flights.html) · [CC0 package metadata](https://raw.githubusercontent.com/tidyverse/nycflights13/main/DESCRIPTION) · [Rdatasets flight CSV](https://vincentarelbundock.github.io/Rdatasets/csv/nycflights13/flights.csv)
+- **NYC weather.** The Parquet file keeps the station, month, timestamp, and visibility from 26,115 hourly observations at JFK, LaGuardia, and Newark. The flight and weather files retain the UTC timestamp strings published by Rdatasets. [Weather data and source](https://nycflights13.tidyverse.org/reference/weather.html) · [Rdatasets weather CSV](https://vincentarelbundock.github.io/Rdatasets/csv/nycflights13/weather.csv)
 - **Hotels.** The Parquet file selects hotel, cancellation flag, lead time, arrival year, and arrival month from the full combined CSV. The source is *Hotel booking demand datasets* by Nuno António, Ana de Almeida, and Luís Nunes (2019), distributed under CC BY 4.0. [Original publication](https://pmc.ncbi.nlm.nih.gov/articles/PMC6297060/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [TidyTuesday CSV](https://raw.githubusercontent.com/rfordatascience/tidytuesday/main/data/2020/2020-02-11/hotels.csv)
 
-To regenerate the Parquet files, download the linked CSVs as `Flights.csv` and `Hotels.csv`. From the repository root, pipe their paths and the [conversion SQL](prepare_parquet.sql) to the DuckDB CLI.
+To regenerate the Parquet files, download the linked CSVs as `Flights.csv`, `Weather.csv`, and `Hotels.csv`. From the repository root, pipe their paths and the [conversion SQL](prepare_parquet.sql) to the DuckDB CLI.
 
 ```sh
 {
     printf "%s\n" "SET VARIABLE flights_csv = '/path/to/Flights.csv';"
+    printf "%s\n" "SET VARIABLE weather_csv = '/path/to/Weather.csv';"
     printf "%s\n" "SET VARIABLE hotels_csv = '/path/to/Hotels.csv';"
     cat examples/travel/prepare_parquet.sql
 } | duckdb

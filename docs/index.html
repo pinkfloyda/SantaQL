@@ -53,7 +53,9 @@
   pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; background: var(--code);
         color: var(--code-ink); font-size: .87rem; line-height: 1.52; }
   .keyword { color: var(--syntax); }
-  .motivation, .workspace, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
+  .motivation, .case-studies, .workspace, .install {
+    border-top: 1px solid var(--line); padding-block: 2.1rem;
+  }
   .terminal-shot { display: block; overflow: hidden; margin-top: 1.15rem; background: #101c17;
                    border: 1px solid var(--line); border-radius: .65rem; }
   .terminal-shot img { display: block; width: 100%; height: auto; }
@@ -62,6 +64,8 @@
   .grid p { color: var(--muted); }
   .comparison-example + .comparison-example { margin-top: 2rem; }
   .comparison-grid pre { white-space: pre; }
+  .case-studies summary { color: var(--accent); cursor: pointer; }
+  .case-studies details pre { margin-top: .65rem; }
   .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .platform-links { list-style: none; padding: 0; margin: .9rem 0; }
   .platform-links li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .8rem; padding-block: .35rem; }
@@ -73,7 +77,7 @@
   .source-install pre { margin-bottom: 0; }
   footer { border-top: 1px solid var(--line); padding-block: 1.45rem; color: var(--muted); font-size: .95rem; }
   @media (max-width: 49rem) {
-    .hero, .motivation .grid { grid-template-columns: minmax(0, 1fr); }
+    .hero, .motivation .grid, .case-studies .grid { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 34rem) {
     .frame { width: calc(100% - 2rem); }
@@ -93,6 +97,7 @@
     </a>
     <nav aria-label="Main navigation">
       <a href="#why-santaql">Why SantaQL?</a>
+      <a href="#case-studies">Case studies</a>
       <a href="#workspace">Terminal workspace</a>
       <a href="reference.html">Language reference</a>
       <a href="#install">Install</a>
@@ -283,6 +288,86 @@ ORDER BY name;</code></pre>
         </article>
       </div>
     </section>
+  </section>
+
+  <section class="case-studies" id="case-studies" aria-labelledby="case-studies-heading">
+    <h2 id="case-studies-heading">Case studies</h2>
+    <div class="grid">
+      <article class="panel">
+        <h3>Flights</h3>
+        <p>Use 336,776 NYC flight records from 2013 and hourly weather observations from the departure airports.
+          <a href="https://nycflights13.tidyverse.org/reference/flights.html">Flight data</a> ·
+          <a href="https://nycflights13.tidyverse.org/reference/weather.html">Weather data</a></p>
+        <ul>
+          <li>Rank routes by average arrival delay, with a minimum sample size for each route.
+            <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/nycflights/route-delays.santaql">Route delays</a></li>
+          <li>Build a ranked destination list inside each departure airport record.
+            <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/nycflights/destinations-by-airport.santaql">Top destinations</a></li>
+          <li>Join 9,812 July departures from JFK to weather by scheduled hour, then compare delay averages
+            for visibility below three miles and visibility of three miles or more.</li>
+        </ul>
+        <details>
+          <summary>View the departure visibility query</summary>
+          <pre><code>Weather
+| filter origin == "JFK"
+    and month == 7
+    and visib is not null
+as Readings
+
+Flights
+| filter origin == "JFK"
+    and month == 7
+    and dep_delay is not null
+| join Readings [w] on time_hour == w.time_hour
+| group by w.visib &lt; 3 as lowVisibility {
+    departures: count(),
+    meanDelayMinutes: avg(dep_delay),
+}
+| order by lowVisibility</code></pre>
+        </details>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/travel#nyc-flight-delays">Run the flight case study</a></p>
+      </article>
+      <article class="panel">
+        <h3>Supply chain</h3>
+        <p>Follow product, inventory, order, and warehouse records in synthetic JSON modeled on Shopify's API.</p>
+        <ul>
+          <li>Expand inventory lists and join them to the product catalog to find variants with no stock available
+            at active locations. Keep committed and incoming counts on the same row.</li>
+          <li>Use two weeks of allocated sales to estimate seven-day demand and flag shortfalls by location and variant.
+            <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/forecast.santaql">Demand forecast</a></li>
+          <li>Keep split shipments and warehouse assignments in separate nested lists. Reconcile their totals
+            for each order line.
+            <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/trace.santaql">Shipment trace</a> ·
+            <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/reconcile.santaql">Reconciliation</a></li>
+        </ul>
+        <details>
+          <summary>View the stockout query</summary>
+          <pre><code>Product
+| expand variants.nodes as v
+{ product: title, variant: v.title, sku: v.sku, itemId: v.inventoryItem.id } as Catalog
+
+InventoryItem
+| filter tracked
+| expand inventoryLevels.nodes as level
+| expand level.quantities as q
+{ levelId: level.id, itemId: id, locationId: level.location.id,
+  state: q.name, units: q.quantity } as States
+
+States
+| filter state == "available" and units &lt;= 0
+| join States [c] on levelId == c.levelId and c.state == "committed"
+| join States [i] on levelId == i.levelId and i.state == "incoming"
+| join Catalog [p] on itemId == p.itemId
+| join Location [l] on locationId == l.id and l.isActive
+{
+    location: l.name, product: p.product, variant: p.variant, sku: p.sku,
+    available: units, committed: c.units, incoming: i.units,
+}
+| order by location, sku</code></pre>
+        </details>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/shopify">Run the supply chain case study</a></p>
+      </article>
+    </div>
   </section>
 
   <section class="workspace" id="workspace" aria-labelledby="workspace-heading">

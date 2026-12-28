@@ -38,7 +38,7 @@
   h1, h2 { line-height: 1.08; letter-spacing: -.045em; margin: 0; }
   h1 { font-size: clamp(2.6rem, 6.4vw, 4.7rem); }
   h2 { font-size: clamp(1.65rem, 3vw, 2.2rem); }
-  h3 { margin: 0 0 .5rem; }
+  h3, h4 { margin: 0 0 .5rem; }
   p { margin: .65rem 0 1rem; }
   .lead { color: var(--muted); font-size: clamp(1.06rem, 2vw, 1.22rem); max-width: 40ch; margin-top: 0; }
   .actions { display: flex; flex-wrap: wrap; gap: .55rem; margin-top: 1.5rem; }
@@ -53,7 +53,7 @@
   pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; background: var(--code);
         color: var(--code-ink); font-size: .87rem; line-height: 1.52; }
   .keyword { color: var(--syntax); }
-  .workspace, .examples, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
+  .motivation, .workspace, .examples, .install { border-top: 1px solid var(--line); padding-block: 2.1rem; }
   .terminal-shot { display: block; overflow: hidden; margin-top: 1.15rem; background: #101c17;
                    border: 1px solid var(--line); border-radius: .65rem; }
   .terminal-shot img { display: block; width: 100%; height: auto; }
@@ -66,9 +66,13 @@
   .platform-links li + li { border-top: 1px solid var(--line); }
   .platform-links strong { min-width: 4.4rem; }
   .source-install, .example-feature { margin-top: 1rem; }
+  .language-design { margin-block: 1.5rem; }
+  .language-design li + li { margin-top: .5rem; }
   .source-install pre { margin-bottom: 0; }
   footer { border-top: 1px solid var(--line); padding-block: 1.45rem; color: var(--muted); font-size: .95rem; }
-  @media (max-width: 49rem) { .hero { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 49rem) {
+    .hero, .motivation .grid { grid-template-columns: minmax(0, 1fr); }
+  }
   @media (max-width: 34rem) {
     .frame { width: calc(100% - 2rem); }
     header .frame { flex-wrap: wrap; }
@@ -86,6 +90,7 @@
       <span>{SantaQL}</span>
     </a>
     <nav aria-label="Main navigation">
+      <a href="#why-santaql">Why SantaQL?</a>
       <a href="#workspace">Terminal workspace</a>
       <a href="reference.html">Language reference</a>
       <a href="#install">Install</a>
@@ -103,6 +108,79 @@
         <a class="button" href="#workspace">See the workspace</a>
       </div>
     </div>
+  </section>
+
+  <section class="motivation" id="why-santaql" aria-labelledby="motivation-heading">
+    <h2 id="motivation-heading">Why SantaQL?</h2>
+    <p class="section-intro">
+      SQL is built around rows and tables. Real-world data often has a natural hierarchy, like orders
+      with line items that ship in batches. Flattening that data for analysis can multiply rows and
+      add work when you need to rebuild the original shape. DuckDB SQL and SQL++ let you query nested
+      data directly using familiar SQL syntax, though reshaping it can still take several nested expressions.
+      <a href="https://duckdb.org/docs/sql/functions/list#list-comprehension">DuckDB list comprehensions</a> ·
+      <a href="https://docs.couchbase.com/server/current/n1ql/n1ql-language-reference/index.html#nested-path-expressions">SQL++ nested paths</a>
+    </p>
+    <p class="section-intro">
+      SantaQL is a read-only query language for tables and nested data. A query starts with a Bag
+      of records, similar to the rows of a DataFrame. A Bag is unordered and keeps duplicate rows.
+      Each record can hold nested Objects and ordered Lists directly.
+    </p>
+    <p class="section-intro">
+      GraphQL’s nested field selections inspired the braces. The pipelines follow a pattern shared
+      with PRQL.
+      <a href="https://graphql.org/learn/queries/">GraphQL</a> ·
+      <a href="https://prql-lang.org/book/">PRQL</a>
+    </p>
+
+    <div class="language-design">
+      <h3>How to read SantaQL</h3>
+      <ul class="section-intro">
+        <li><strong>Braces <code>{ }</code> shape the result.</strong> Pick, rename, or compute fields
+          for each input row. Nest braces to shape records inside a field, as in
+          <code>lineItems { sku }</code>, which keeps one record per line item.</li>
+        <li><strong>Dot <code>.</code> follows fields inside a value.</strong>
+          <code>customer.name</code> reads a field on an Object.
+          <code>lineItems.shipments.qty</code> follows the same kind of field path through Lists,
+          preserving their nesting, order, and empty Lists.</li>
+        <li><strong>Pipe <code>|</code> transforms the Bag of rows.</strong> Read filters, joins, and
+          summaries from left to right. Use <code>expand</code> when you want List elements to become
+          rows, and <code>collect(...)</code> when you want query results inside a List field.</li>
+      </ul>
+      <p class="section-intro">The braces show what comes out at each level. The pipeline shows how
+        the rows got there. That gives you a place to inspect results and make edits stage by stage,
+        including when AI drafts the query. <a href="reference.html#projection">Projection and field access</a></p>
+    </div>
+
+    <h3>Keep shipments inside each order’s line items</h3>
+    <p class="section-intro">Both queries work directly on the nested input. Each returns one row per order, with an ordered list of shipment quantities per line item. Orders with no line items and items with no shipments keep their empty lists.</p>
+    <div class="grid">
+      <article class="panel">
+        <h4>SantaQL</h4>
+        <pre><code>Order [o] {
+    id,
+    customerName: customer.name,
+    lineItems [li] {
+        sku,
+        orderedValue: li.price * li.qty,
+        shipmentQuantities: shipments.qty,
+        orderId: o.id,
+    },
+}</code></pre>
+      </article>
+      <article class="panel">
+        <h4>DuckDB SQL</h4>
+        <pre><code><span class="keyword">SELECT</span> o.id, o.customer.name AS customerName,
+    [CASE WHEN li IS NOT NULL THEN {
+        'sku': li.sku,
+        'orderedValue': li.price * li.qty,
+        'shipmentQuantities': [s.qty FOR s IN li.shipments],
+        'orderId': o.id
+    } END FOR li IN o.lineItems] AS lineItems
+<span class="keyword">FROM</span> read_json_auto('examples/data/Order.json') AS o;</code></pre>
+      </article>
+    </div>
+    <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/data/Order.json">Sample input</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/tests/fixtures/order-result.json">Result</a></p>
+    <p>For a larger example, trace nested assignments and shipments for a Shopify order. <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/trace.santaql">SantaQL shipment trace</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/trace.sql">DuckDB SQL shipment trace</a></p>
   </section>
 
   <section class="workspace" id="workspace" aria-labelledby="workspace-heading">

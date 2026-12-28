@@ -1,0 +1,22 @@
+Hotels
+| group by hotel, arrival_date_year as year, arrival_date_month as month {
+    bookings: count(),
+    canceled: sum(is_canceled),
+}
+as Monthly
+
+Monthly { hotel }
+| distinct
+as HotelNames
+
+HotelNames [h] {
+    hotel,
+    topMonths: collect(
+        Monthly [m]
+        | filter m.hotel == h.hotel
+        { year, month, bookings, canceled }
+        | order by canceled desc, year, month
+        | limit 3
+    ),
+}
+| order by hotel

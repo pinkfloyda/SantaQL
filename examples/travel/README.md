@@ -63,6 +63,12 @@ After loading the datasets, run the standalone SELECT in the query editor or thr
 
 ## Hotel cancellations
 
+[Cancellation months](hotels/cancellation-months.santaql) groups the published hotel booking records by scheduled arrival month and returns the three months with the most cancellations inside each hotel record. The [DuckDB SQL](hotels/cancellation-months.sql) and [AsterixDB SQL++](hotels/cancellation-months.sqlpp) queries return the same ordered lists.
+
+The [hotel stays](hotels/quickstart/stays.santaql) quickstart uses a small sample of JSON hotel rooms and CSV bookings. The [DuckDB SQL](hotels/quickstart/stays.sql) and [AsterixDB SQL++](hotels/quickstart/stays.sqlpp) versions preserve room order and empty lists.
+
+Run the DuckDB queries from the repository root. For AsterixDB, load the quickstart inputs into datasets named `Hotel` and `Booking`, using `id` as the primary key for both. Import `nights` as an integer and `confirmed` as a Boolean. For cancellation months, export `Hotels.parquet` to JSON Lines and load it into `Hotels`, using a generated primary key to retain every booking. See the [AsterixDB SQL++ manual](https://asterixdb.apache.org/docs/0.9.9/sqlpp/manual.html) for the LOAD statement.
+
 [Cancellations](hotels/cancellations.santaql) uses all 119,390 bookings. It groups by hotel, sums the 0/1 cancellation flag, and calculates the percentage in a separate projection.
 
 | Hotel | Bookings | Cancellations | Rate |

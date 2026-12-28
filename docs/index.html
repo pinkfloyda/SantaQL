@@ -117,9 +117,9 @@
     <p class="section-intro">
       SQL is built around rows and tables. Real-world data often has a natural hierarchy, like a
       hotel with several room categories, each with its own bookings. Flattening that data
-      can multiply rows and add work when you need to rebuild the original shape. DuckDB SQL and SQL++ let you query nested
-      data directly using familiar SQL syntax, though reshaping it can still take several nested expressions.
-      <a href="https://duckdb.org/docs/sql/functions/list#list-comprehension">DuckDB list comprehensions</a> ·
+      can multiply rows and add work when you need to rebuild the original shape. SQL++ extends
+      familiar SQL syntax to query nested data directly. These comparisons use the Apache AsterixDB
+      dialect.
       <a href="https://asterixdb.apache.org/docs/0.9.9/sqlpp/manual.html">AsterixDB SQL++</a>
     </p>
     <p class="section-intro">
@@ -180,52 +180,6 @@
           <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/quickstart/stays.santaql">Open SantaQL query</a></p>
         </article>
         <article class="panel">
-          <h4>DuckDB SQL</h4>
-          <pre><code>WITH Bookings AS (
-    SELECT * FROM read_csv_auto(
-        'examples/travel/hotels/quickstart/data/Booking.csv'
-    )
-)
-SELECT h.name,
-    ARRAY(
-        SELECT struct_pack(
-            kind := r.kind,
-            stays := ARRAY(
-                SELECT struct_pack(
-                    id := b.id, nights := b.nights, cost := b.nights * r.nightly
-                )
-                FROM Bookings b
-                WHERE b.hotelId = h.id AND b.kind = r.kind AND b.confirmed
-                ORDER BY b.id
-            )
-        )
-        FROM unnest(h.rooms) WITH ORDINALITY AS room(r, pos)
-        ORDER BY pos
-    ) AS rooms
-FROM read_json_auto('examples/travel/hotels/quickstart/data/Hotel.json') h
-ORDER BY h.name;</code></pre>
-          <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/quickstart/stays.sql">Open DuckDB SQL query</a></p>
-        </article>
-      </div>
-      <div class="grid comparison-grid">
-        <article class="panel">
-          <h4>SantaQL</h4>
-          <pre><code>Hotel [h] {
-    name,
-    rooms [r] {
-        kind,
-        stays: collect(
-            Booking
-            | filter hotelId == h.id and kind == r.kind and confirmed
-            { id, nights, cost: nights * r.nightly }
-            | order by id
-        ),
-    },
-}
-| order by name</code></pre>
-          <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/quickstart/stays.santaql">Open SantaQL query</a></p>
-        </article>
-        <article class="panel">
           <h4>SQL++ (AsterixDB)</h4>
           <pre><code>SELECT h.name,
     (SELECT r.kind,
@@ -250,56 +204,6 @@ ORDER BY h.name;</code></pre>
         per hotel with a nested list of its three months with the most cancellations.
         <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC6297060/">Hotel booking demand dataset</a>
       </p>
-      <div class="grid comparison-grid">
-        <article class="panel">
-          <h4>SantaQL</h4>
-          <pre><code>Hotels
-| group by hotel, arrival_date_year as year, arrival_date_month as month {
-    bookings: count(),
-    canceled: sum(is_canceled),
-}
-as Monthly
-
-Monthly { hotel }
-| distinct
-as HotelNames
-
-HotelNames [h] {
-    hotel,
-    topMonths: collect(
-        Monthly [m]
-        | filter m.hotel == h.hotel
-        { year, month, bookings, canceled }
-        | order by canceled desc, year, month
-        | limit 3
-    ),
-}
-| order by hotel</code></pre>
-          <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/cancellation-months.santaql">Open SantaQL query</a></p>
-        </article>
-        <article class="panel">
-          <h4>DuckDB SQL</h4>
-          <pre><code>WITH Monthly AS (
-    SELECT hotel, arrival_date_year AS year, arrival_date_month AS month,
-        count(*) AS bookings, sum(is_canceled) AS canceled
-    FROM read_parquet('examples/travel/hotels/data/Hotels.parquet')
-    GROUP BY hotel, year, month
-    QUALIFY row_number() OVER (
-        PARTITION BY hotel ORDER BY canceled DESC, year, month
-    ) &lt;= 3
-)
-SELECT hotel,
-    list(
-        struct_pack(year := year, month := month,
-            bookings := bookings, canceled := canceled)
-        ORDER BY canceled DESC, year, month
-    ) AS topMonths
-FROM Monthly
-GROUP BY hotel
-ORDER BY hotel;</code></pre>
-          <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/cancellation-months.sql">Open DuckDB SQL query</a></p>
-        </article>
-      </div>
       <div class="grid comparison-grid">
         <article class="panel">
           <h4>SantaQL</h4>

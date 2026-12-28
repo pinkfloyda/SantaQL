@@ -4,8 +4,14 @@ Hotel [h] {
         kind,
         stays: collect(
             Booking
-            | filter hotelId == h.id and kind == r.kind and confirmed
-            { id, nights, cost: nights * r.nightly }
+            | filter hotelId == h.id
+                and kind == r.kind
+                and confirmed
+            {
+                id,
+                nights,
+                cost: nights * r.nightly,
+            }
             | order by id
         ),
     },

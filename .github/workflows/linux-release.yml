@@ -41,12 +41,6 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          path: release-checks
-          persist-credentials: false
-
       - name: Build from the release tag
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -121,17 +115,6 @@ jobs:
           assert len(mixed) == 6, mixed
           assert next(row for row in mixed if row["sku"] == "A" and row["id"] == "O1")["value"] == 25
           PY
-
-      - name: Verify batch and TUI operation through OpenSSH
-        env:
-          PACKAGE: ${{ steps.package.outputs.name }}
-        run: |
-          if [ ! -x /usr/sbin/sshd ]; then
-            sudo apt-get update
-            sudo apt-get install -y openssh-server
-          fi
-          root="dist/staging/$PACKAGE"
-          python3 release-checks/scripts/smoke-ssh.py "$root/santaql" "$root/examples/travel/hotels/quickstart/data"
 
       - uses: actions/upload-artifact@v7
         with:

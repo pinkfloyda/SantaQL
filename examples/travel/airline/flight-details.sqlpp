@@ -1,0 +1,12 @@
+SELECT b.ref,
+    (SELECT t.outbound,
+        (SELECT leg.cabin,
+            (SELECT VALUE f.route
+             FROM Flight AS f
+             WHERE f.id = leg.flightId)[0] AS route
+         FROM t.legs AS leg AT leg_pos
+         ORDER BY leg_pos) AS legs
+     FROM b.tickets AS t AT ticket_pos
+     ORDER BY ticket_pos) AS tickets
+FROM Booking AS b
+WHERE b.ref = "1FMC7Z";

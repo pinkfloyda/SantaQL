@@ -24,9 +24,42 @@ The fixture contains 500 bookings, 1,224 tickets, 1,633 flight segments, and 849
 
 The flight details query returns routes `PG0120` and `PG0117` on the outbound ticket, and `PG0118` and `PG0119` on the return ticket. The lookup uses `collect(...)[0]` on a unique flight ID.
 
+### Compare the itinerary across languages
+
+The [SantaQL](airline/flight-details.santaql), [DuckDB SQL](airline/flight-details.sql), and [AsterixDB SQL++](airline/flight-details.sqlpp) versions return the same fields with the same ticket and leg order. The DuckDB query reads the two JSON files from the repository root. SQL++ uses the same JSON records loaded into datasets named `Booking` and `Flight`.
+
+```sh
+duckdb < examples/travel/airline/flight-details.sql
+```
+
+To run the SQL++ version, start an [AsterixDB sample cluster](https://asterixdb.apache.org/docs/0.9.9/ncservice.html). From the repository root, send the dataset definitions, JSON records, and SELECT to the local query service.
+
+```sh
+python3 - <<'PY' | curl --fail-with-body --silent --show-error \
+    --data-urlencode 'statement@-' http://127.0.0.1:19002/query/service
+from pathlib import Path
+
+folder = Path("examples/travel/airline")
+statements = []
+for dataset, key, kind in [("Booking", "ref", "string"), ("Flight", "id", "bigint")]:
+    records = (folder / "data" / f"{dataset}.json").read_text()
+    statements.extend([
+        f"CREATE TYPE {dataset}Row AS OPEN {{{key}: {kind}}};",
+        f"CREATE DATASET {dataset}({dataset}Row) PRIMARY KEY {key};",
+        f"INSERT INTO {dataset} (SELECT VALUE item FROM {records} AS item);",
+    ])
+statements.append((folder / "flight-details.sqlpp").read_text())
+print("\n".join(statements))
+PY
+```
+
+After loading the datasets, run the standalone SELECT in the query editor or through the [query API](https://asterixdb.apache.org/docs/0.9.9/api.html).
+
 ## NYC flight delays
 
 [Route delays](nycflights/route-delays.santaql) groups flights by origin and destination, keeps routes with at least 1,000 measured arrivals, and returns the five highest mean delays. It scans all 336,776 flights. Of those, 327,346 have a measured arrival delay. Newark to Richmond ranks first at 25.82 minutes across 1,615 measured arrivals.
+
+[Destinations by airport](nycflights/destinations-by-airport.santaql) counts the same measured arrivals and uses `collect` to keep the three busiest destinations in an ordered List for each departure airport. The top destinations are ORD from EWR (5,828), LAX from JFK (11,159), and ATL from LGA (10,041). The rankings were checked against an independent count from the upstream CSV.
 
 ## Hotel cancellations
 

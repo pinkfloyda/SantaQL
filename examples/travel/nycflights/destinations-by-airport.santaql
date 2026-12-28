@@ -1,0 +1,22 @@
+Flights
+| filter arr_delay is not null
+| group by origin, dest { arrivals: count() }
+| filter arrivals >= 1000
+as Routes
+
+Routes { origin }
+| distinct
+as Origins
+
+Origins [o]
+{
+    origin,
+    destinations: collect(
+        Routes [r]
+        | filter r.origin == o.origin
+        { airport: dest, arrivals }
+        | order by arrivals desc, airport
+        | limit 3
+    ),
+}
+| order by origin

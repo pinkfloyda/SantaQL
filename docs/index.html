@@ -60,6 +60,8 @@
   .section-intro { max-width: 65ch; color: var(--muted); }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
+  .comparison-grid { grid-template-columns: minmax(0, 1fr); }
+  .comparison-grid pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
   .platform-links { list-style: none; padding: 0; margin: .9rem 0; }
   .platform-links li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .8rem; padding-block: .35rem; }
@@ -70,6 +72,9 @@
   .language-design li + li { margin-top: .5rem; }
   .source-install pre { margin-bottom: 0; }
   footer { border-top: 1px solid var(--line); padding-block: 1.45rem; color: var(--muted); font-size: .95rem; }
+  @media (min-width: 65rem) {
+    .comparison-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
   @media (max-width: 49rem) {
     .hero, .motivation .grid { grid-template-columns: minmax(0, 1fr); }
   }
@@ -113,16 +118,17 @@
   <section class="motivation" id="why-santaql" aria-labelledby="motivation-heading">
     <h2 id="motivation-heading">Why SantaQL?</h2>
     <p class="section-intro">
-      SQL is built around rows and tables. Real-world data often has a natural hierarchy, like orders
-      with line items that ship in batches. Flattening that data for analysis can multiply rows and
-      add work when you need to rebuild the original shape. DuckDB SQL and SQL++ let you query nested
+      SQL is built around rows and tables. Real-world data often has a natural hierarchy, like an
+      itinerary with several tickets and a list of flight legs on each ticket. Flattening that data
+      can multiply rows and add work when you need to rebuild the original shape. DuckDB SQL and SQL++ let you query nested
       data directly using familiar SQL syntax, though reshaping it can still take several nested expressions.
       <a href="https://duckdb.org/docs/sql/functions/list#list-comprehension">DuckDB list comprehensions</a> ·
-      <a href="https://docs.couchbase.com/server/current/n1ql/n1ql-language-reference/index.html#nested-path-expressions">SQL++ nested paths</a>
+      <a href="https://asterixdb.apache.org/docs/0.9.9/sqlpp/manual.html">AsterixDB SQL++</a>
     </p>
     <p class="section-intro">
-      SantaQL is a read-only query language for tables and nested data. A query starts with a Bag
-      of records, similar to the rows of a DataFrame. A Bag is unordered and keeps duplicate rows.
+      SantaQL is a read-only query language that works alongside SQL. Its syntax is designed to make
+      transformations easy to draft and audit, and pleasant to revise. A query starts with a Bag of
+      records, similar to the rows of a DataFrame. A Bag is unordered and keeps duplicate rows.
       Each record can hold nested Objects and ordered Lists directly.
     </p>
     <p class="section-intro">
@@ -137,10 +143,10 @@
       <ul class="section-intro">
         <li><strong>Braces <code>{ }</code> shape the result.</strong> Pick, rename, or compute fields
           for each input row. Nest braces to shape records inside a field, as in
-          <code>lineItems { sku }</code>, which keeps one record per line item.</li>
+          <code>legs { cabin }</code>, which keeps one record per flight leg.</li>
         <li><strong>Dot <code>.</code> follows fields inside a value.</strong>
-          <code>customer.name</code> reads a field on an Object.
-          <code>lineItems.shipments.qty</code> follows the same kind of field path through Lists,
+          <code>airport.city</code> reads a field on an Object.
+          <code>tickets.legs.flightId</code> follows the same kind of field path through Lists,
           preserving their nesting, order, and empty Lists.</li>
         <li><strong>Pipe <code>|</code> transforms the Bag of rows.</strong> Read filters, joins, and
           summaries from left to right. Use <code>expand</code> when you want List elements to become
@@ -148,39 +154,77 @@
       </ul>
       <p class="section-intro">The braces show what comes out at each level. The pipeline shows how
         the rows got there. That gives you a place to inspect results and make edits stage by stage,
-        including when AI drafts the query. <a href="reference.html#projection">Projection and field access</a></p>
+        including when AI drafts the query. Because the compiler knows the fields in scope, the
+        editor can suggest field names as you type. <a href="reference.html#projection">Projection and field access</a></p>
     </div>
 
-    <h3>Keep shipments inside each order’s line items</h3>
-    <p class="section-intro">Both queries work directly on the nested input. Each returns one row per order, with an ordered list of shipment quantities per line item. Orders with no line items and items with no shipments keep their empty lists.</p>
-    <div class="grid">
+    <h3>Enrich a flight itinerary without losing ticket boundaries</h3>
+    <p class="section-intro">
+      Each booking contains tickets, and each ticket contains an ordered list of flight legs.
+      Look up each leg’s route in a separate flight table and return the same ticket and leg structure.
+      All three queries use the same inputs adapted from the Postgres Pro airline demo.
+      <a href="https://postgrespro.com/community/demodb">Airline demo dataset</a>
+    </p>
+    <div class="grid comparison-grid">
       <article class="panel">
         <h4>SantaQL</h4>
-        <pre><code>Order [o] {
-    id,
-    customerName: customer.name,
-    lineItems [li] {
-        sku,
-        orderedValue: li.price * li.qty,
-        shipmentQuantities: shipments.qty,
-        orderId: o.id,
+        <pre><code>Booking
+| filter ref == "1FMC7Z"
+{
+    ref,
+    tickets {
+        outbound,
+        legs [leg] {
+            cabin,
+            route: collect(Flight | filter id == leg.flightId { route })[0].route,
+        },
     },
 }</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/airline/flight-details.santaql">Open SantaQL query</a></p>
       </article>
       <article class="panel">
         <h4>DuckDB SQL</h4>
-        <pre><code><span class="keyword">SELECT</span> o.id, o.customer.name AS customerName,
-    [CASE WHEN li IS NOT NULL THEN {
-        'sku': li.sku,
-        'orderedValue': li.price * li.qty,
-        'shipmentQuantities': [s.qty FOR s IN li.shipments],
-        'orderId': o.id
-    } END FOR li IN o.lineItems] AS lineItems
-<span class="keyword">FROM</span> read_json_auto('examples/data/Order.json') AS o;</code></pre>
+        <pre><code>SELECT b.ref,
+    ARRAY(
+        SELECT struct_pack(
+            outbound := t.outbound,
+            legs := ARRAY(
+                SELECT struct_pack(cabin := leg.cabin, route := f.route)
+                FROM unnest(t.legs) WITH ORDINALITY AS l(leg, leg_pos)
+                LEFT JOIN read_json_auto('examples/travel/airline/data/Flight.json') f
+                    ON f.id = leg.flightId
+                ORDER BY leg_pos
+            )
+        )
+        FROM unnest(b.tickets) WITH ORDINALITY AS ticket(t, ticket_pos)
+        ORDER BY ticket_pos
+    ) AS tickets
+FROM read_json_auto('examples/travel/airline/data/Booking.json') b
+WHERE b.ref = '1FMC7Z';</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/airline/flight-details.sql">Open DuckDB SQL query</a></p>
+      </article>
+      <article class="panel">
+        <h4>SQL++ (AsterixDB)</h4>
+        <pre><code>SELECT b.ref,
+    (SELECT t.outbound,
+        (SELECT leg.cabin,
+            (SELECT VALUE f.route
+             FROM Flight AS f
+             WHERE f.id = leg.flightId)[0] AS route
+         FROM t.legs AS leg AT leg_pos
+         ORDER BY leg_pos) AS legs
+     FROM b.tickets AS t AT ticket_pos
+     ORDER BY ticket_pos) AS tickets
+FROM Booking AS b
+WHERE b.ref = "1FMC7Z";</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/airline/flight-details.sqlpp">Open SQL++ (AsterixDB) query</a></p>
       </article>
     </div>
-    <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/data/Order.json">Sample input</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/tests/fixtures/order-result.json">Result</a></p>
-    <p>For a larger example, trace nested assignments and shipments for a Shopify order. <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/trace.santaql">SantaQL shipment trace</a> · <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/shopify/trace.sql">DuckDB SQL shipment trace</a></p>
+    <p class="section-intro">
+      The outbound ticket has routes <code>PG0120</code> and <code>PG0117</code>.
+      The return ticket has <code>PG0118</code> and <code>PG0119</code>.
+      <a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/travel#airline-reservations">Inputs and run instructions</a>
+    </p>
   </section>
 
   <section class="workspace" id="workspace" aria-labelledby="workspace-heading">
@@ -223,39 +267,69 @@ brew install pinkfloyda/santaql/santaql</code></pre>
   </section>
 
   <section class="examples" aria-labelledby="examples">
-    <h2 id="examples">Read nested values or work with rows</h2>
+    <h2 id="examples">Work across nested data and tables</h2>
     <div class="grid">
       <article class="panel">
-        <h3>Keep List structure</h3>
-        <pre><code>Hotel { name, amenities: rooms.amenities }</code></pre>
-        <p>Get one row per hotel, with an amenity List for each room.</p>
-        <a href="reference.html#projection">Projection and field access</a>
+        <h3>Summarize nested flight legs by cabin</h3>
+        <p>Expand booking tickets and their legs into rows, join them to the flight table, then group by cabin. The query accounts for all 1,633 legs in the fixture.</p>
+        <pre><code>Booking
+| expand tickets as t
+| expand t.legs as leg
+| join Flight [f] on f.id == leg.flightId
+| group by leg.cabin {
+    segments: count(),
+    fareCents: sum(leg.fareCents),
+}
+| order by segments desc, cabin</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/airline/cabin-fares.santaql">Open query</a></p>
       </article>
       <article class="panel">
-        <h3>Summarize bookings</h3>
-        <pre><code>Booking
-| group by kind { nights: sum(nights) }</code></pre>
-        <p>Get one row per room category, with total booked nights.</p>
-        <a href="reference.html#statistics">Groups and statistics</a>
+        <h3>Build ranked lists from NYC flight rows</h3>
+        <p>Count flights with recorded arrival delays by route. Return one row per departure airport, with its three busiest destinations nested inside. Verified against the published data for all 336,776 flights departing NYC in 2013.</p>
+        <pre><code>Flights
+| filter arr_delay is not null
+| group by origin, dest { arrivals: count() }
+| filter arrivals &gt;= 1000
+as Routes
+
+Routes { origin }
+| distinct
+as Origins
+
+Origins [o]
+{
+    origin,
+    destinations: collect(
+        Routes [r]
+        | filter r.origin == o.origin
+        { airport: dest, arrivals }
+        | order by arrivals desc, airport
+        | limit 3
+    ),
+}
+| order by origin</code></pre>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/nycflights/destinations-by-airport.santaql">Open query</a></p>
+        <p><a href="https://nycflights13.tidyverse.org/reference/flights.html">nycflights13 flight data</a></p>
       </article>
     </div>
     <figure class="panel example-feature">
-      <h3>Nest matching bookings inside each room</h3>
+      <h3>Nest CSV bookings inside JSON hotel rooms</h3>
       <pre><code>Hotel [h] {
     name,
     rooms [r] {
         kind,
-        stays: <span class="keyword">collect</span>(
+        stays: collect(
             Booking
-            | <span class="keyword">filter</span> hotelId == h.id and kind == r.kind
-                and confirmed
+            | filter hotelId == h.id and kind == r.kind and confirmed
             { id, nights, cost: nights * r.nightly }
-            | <span class="keyword">order by</span> id
+            | order by id
         ),
     },
 }
-| <span class="keyword">order by</span> name</code></pre>
-      <figcaption>Match CSV bookings to rooms in JSON. Keep each confirmed stay inside its room and calculate its cost.</figcaption>
+| order by name</code></pre>
+      <figcaption>Match CSV booking rows to nested room categories by hotel and room kind.
+        Keep each confirmed stay inside its room and calculate the cost.
+        <a href="https://github.com/pinkfloyda/SantaQL/blob/main/examples/travel/hotels/quickstart/stays.santaql">Open query</a></figcaption>
     </figure>
   </section>
 

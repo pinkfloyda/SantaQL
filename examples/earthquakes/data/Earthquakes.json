@@ -1,0 +1,426 @@
+[
+  {
+    "type": "Feature",
+    "id": "us7000m98g",
+    "properties": {
+      "mag": 5.9,
+      "place": "7 km SW of Kuji, Japan",
+      "time": 1711999476670,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 6.357
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 24
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        141.6984,
+        40.1435,
+        73
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9bq",
+    "properties": {
+      "mag": 6.2,
+      "place": "137 km ENE of Saipan, Northern Mariana Islands",
+      "time": 1712051648569,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 3.844
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 10
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        146.8779,
+        15.8146,
+        10
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9g4",
+    "properties": {
+      "mag": 7.4,
+      "place": "15 km S of Hualien City, Taiwan",
+      "time": 1712102292173,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 7.99
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 635
+            }
+          },
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 6
+            }
+          },
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 22
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.5976,
+        23.8356,
+        40
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9gc",
+    "properties": {
+      "mag": 6.4,
+      "place": "15 km NNE of Hualien City, Taiwan",
+      "time": 1712103085266,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 6.879
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 49
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.6812,
+        24.1021,
+        13.931
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9gh",
+    "properties": {
+      "mag": 5.6,
+      "place": "21 km NNE of Hualien City, Taiwan",
+      "time": 1712104536982,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 6.114
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 2
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.6993,
+        24.1511,
+        15.864
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9gp",
+    "properties": {
+      "mag": 5.6,
+      "place": "24 km NNE of Hualien City, Taiwan",
+      "time": 1712105204732,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 6.088
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.7273,
+        24.1702,
+        14.297
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000mbfv",
+    "properties": {
+      "mag": 5.7,
+      "place": "27 km SE of Hualien City, Taiwan",
+      "time": 1712108387928,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 5.401
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 2
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.7835,
+        23.7873,
+        26.363
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9hp",
+    "properties": {
+      "mag": 5.7,
+      "place": "41 km NE of Hualien City, Taiwan",
+      "time": 1712110476488,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 4.985
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 6
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        121.9338,
+        24.1954,
+        41.798
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000m9sq",
+    "properties": {
+      "mag": 6.1,
+      "place": "77 km E of Minami-Sōma, Japan",
+      "time": 1712200590313,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 4.09
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 81
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        141.856,
+        37.7104,
+        29
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000ma2w",
+    "properties": {
+      "mag": 6.8,
+      "place": "Maug Islands region, Northern Mariana Islands",
+      "time": 1712314996357,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 4.174
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 100
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        145.3659,
+        19.1103,
+        222
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000ma59",
+    "properties": {
+      "mag": 5.7,
+      "place": "33 km NNE of Sarupathar, India",
+      "time": 1712321138655,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 5.309
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 29
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        96.9139,
+        26.4924,
+        69.136
+      ]
+    }
+  },
+  {
+    "type": "Feature",
+    "id": "us7000maah",
+    "properties": {
+      "mag": 5.6,
+      "place": "74 km NW of Neiafu, Tonga",
+      "time": 1712349133197,
+      "products": {
+        "shakemap": [
+          {
+            "source": "us",
+            "properties": {
+              "maxmmi": 3.977
+            }
+          }
+        ],
+        "dyfi": [
+          {
+            "source": "us",
+            "properties": {
+              "numResp": 4
+            }
+          }
+        ]
+      }
+    },
+    "geometry": {
+      "type": "Point",
+      "coordinates": [
+        -174.4561,
+        -18.147,
+        114.688
+      ]
+    }
+  }
+]

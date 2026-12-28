@@ -1,0 +1,20 @@
+Earthquakes {
+    id,
+    place: properties.place,
+    magnitude: properties.mag,
+    depthKm:
+        geometry.coordinates[2],
+    reports: properties.products {
+        shakemap {
+            source,
+            maxIntensity:
+                properties.maxmmi,
+        },
+        dyfi {
+            source,
+            responses:
+                properties.numResp,
+        },
+    },
+}
+| order by magnitude desc, id

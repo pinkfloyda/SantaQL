@@ -63,7 +63,6 @@
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
   .comparison-example + .comparison-example { margin-top: 2rem; }
-  .case-studies .grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
   .case-studies summary { color: var(--accent); cursor: pointer; }
   .case-studies details pre { margin-top: .65rem; }
   .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -83,6 +82,7 @@
     .frame { width: calc(100% - 2rem); }
     header .frame { flex-wrap: wrap; }
     .grid { grid-template-columns: minmax(0, 1fr); }
+    .case-studies details pre { padding-inline: .8rem; }
   }
 </style>
 </head>
@@ -443,6 +443,40 @@ States
 | order by title</code></pre>
         </details>
         <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/openalex">Run the research case study</a></p>
+      </article>
+      <article class="panel" id="earthquakes">
+        <h3>Earthquakes</h3>
+        <p>Rank 12 earthquakes from a week of USGS GeoJSON records and keep their reports under each event.
+          <a href="https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson_detail.php">USGS event data</a></p>
+        <ul>
+          <li>Read the magnitude from event properties and depth from the coordinate list.</li>
+          <li>Keep ShakeMap and “Did You Feel It?” products in separate lists.</li>
+          <li>Preserve events with no felt-response product and keep multiple products in source order.</li>
+        </ul>
+        <details>
+          <summary>View the earthquake reports query</summary>
+          <pre><code>Earthquakes {
+    id,
+    place: properties.place,
+    magnitude: properties.mag,
+    depthKm:
+        geometry.coordinates[2],
+    reports: properties.products {
+        shakemap {
+            source,
+            maxIntensity:
+                properties.maxmmi,
+        },
+        dyfi {
+            source,
+            responses:
+                properties.numResp,
+        },
+    },
+}
+| order by magnitude desc, id</code></pre>
+        </details>
+        <p><a href="https://github.com/pinkfloyda/SantaQL/tree/main/examples/earthquakes">Run the earthquake case study</a></p>
       </article>
     </div>
   </section>

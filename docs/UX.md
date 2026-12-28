@@ -40,6 +40,7 @@ For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`
 
 - The [homepage](index.html) uses the green Santa hat above `{SantaQL}` in the header, with plain **SantaQL** as the browser tab title. Use the existing green palette in light and dark modes.
 - Show each hotel comparison with SantaQL on the left and AsterixDB SQL++ on the right. Stack each pair on narrow screens.
+- Arrange the case studies two per row on desktop and stack them on narrow screens. Keep the runnable query in each card expandable.
 - The workspace preview shows the sample query and its JSON result side by side, with a short explanation of the Vim-like editor. Keep the preview based on a real SantaQL session and link to the full-size image. The [browser reference](reference.html#cli) carries the detailed CLI and TUI instructions.
 - Put Homebrew first for Apple Silicon macOS. Include the macOS archive and curl instructions, Linux x86-64 and ARM64 executables with checksums and wget instructions, and Cargo source installation. Check versioned links against the actual published release when updating installation copy. Mark checkout-only behavior as such.
 - Keep the homepage and reference usable on narrow screens. Let installation commands wrap visibly while keeping the original text copyable.

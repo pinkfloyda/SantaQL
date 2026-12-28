@@ -50,7 +50,7 @@
   figure { margin: 0; min-width: 0; }
   figcaption { margin-top: .7rem; font-size: .92rem; color: var(--muted); }
   pre, code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
-  pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; background: var(--code);
+  pre { margin: 0; padding: 1.05rem; border-radius: .45rem; overflow-x: auto; white-space: pre; background: var(--code);
         color: var(--code-ink); font-size: .87rem; line-height: 1.52; }
   .keyword { color: var(--syntax); }
   .motivation, .case-studies, .workspace, .install {
@@ -63,7 +63,6 @@
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.15rem; }
   .grid p { color: var(--muted); }
   .comparison-example + .comparison-example { margin-top: 2rem; }
-  .comparison-grid pre { white-space: pre; }
   .case-studies summary { color: var(--accent); cursor: pointer; }
   .case-studies details pre { margin-top: .65rem; }
   .install pre { margin: .9rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -228,7 +227,11 @@ ORDER BY h.name;</code></pre>
         <article class="panel">
           <h4>SantaQL</h4>
           <pre><code>Hotels
-| group by hotel, arrival_date_year as year, arrival_date_month as month {
+| group by
+    hotel,
+    arrival_date_year as year,
+    arrival_date_month as month
+{
     bookings: count(),
     canceled: sum(is_canceled),
 }
@@ -242,9 +245,18 @@ HotelNames [h] {
     hotel,
     topMonths: collect(
         Monthly [m]
-        | filter m.hotel == h.hotel
-        { year, month, bookings, canceled }
-        | order by canceled desc, year, month
+        | filter
+            m.hotel == h.hotel
+        {
+            year,
+            month,
+            bookings,
+            canceled,
+        }
+        | order by
+            canceled desc,
+            year,
+            month
         | limit 3
     ),
 }
@@ -344,24 +356,50 @@ Flights
           <summary>View the stockout query</summary>
           <pre><code>Product
 | expand variants.nodes as v
-{ product: title, variant: v.title, sku: v.sku, itemId: v.inventoryItem.id } as Catalog
+{
+    product: title,
+    variant: v.title,
+    sku: v.sku,
+    itemId: v.inventoryItem.id,
+}
+as Catalog
 
 InventoryItem
 | filter tracked
-| expand inventoryLevels.nodes as level
+| expand inventoryLevels.nodes
+    as level
 | expand level.quantities as q
-{ levelId: level.id, itemId: id, locationId: level.location.id,
-  state: q.name, units: q.quantity } as States
+{
+    levelId: level.id,
+    itemId: id,
+    locationId: level.location.id,
+    state: q.name,
+    units: q.quantity,
+}
+as States
 
 States
-| filter state == "available" and units &lt;= 0
-| join States [c] on levelId == c.levelId and c.state == "committed"
-| join States [i] on levelId == i.levelId and i.state == "incoming"
-| join Catalog [p] on itemId == p.itemId
-| join Location [l] on locationId == l.id and l.isActive
+| filter state == "available"
+    and units &lt;= 0
+| join States [c]
+    on levelId == c.levelId
+    and c.state == "committed"
+| join States [i]
+    on levelId == i.levelId
+    and i.state == "incoming"
+| join Catalog [p]
+    on itemId == p.itemId
+| join Location [l]
+    on locationId == l.id
+    and l.isActive
 {
-    location: l.name, product: p.product, variant: p.variant, sku: p.sku,
-    available: units, committed: c.units, incoming: i.units,
+    location: l.name,
+    product: p.product,
+    variant: p.variant,
+    sku: p.sku,
+    available: units,
+    committed: c.units,
+    incoming: i.units,
 }
 | order by location, sku</code></pre>
         </details>

@@ -311,7 +311,6 @@ Booking
 ## Reference and examples
 
 - [Language reference](docs/reference.html) covers the data model and syntax with runnable hotel examples. Open the HTML in a browser for the section navigation.
-- [TUI and website UX](docs/UX.md) records the agreed behavior for contributors working on either interface.
 - [Travel examples](examples/travel/README.md) cover airline itineraries, NYC flight delays, and hotel cancellations.
 - [Shopify examples](examples/shopify/README.md) cover fulfillment, stockouts, and demand forecasts.
 

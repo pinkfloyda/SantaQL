@@ -3,7 +3,7 @@ use std::env;
 use edtui::{EditorMode, EditorTheme, EditorView, LineNumbers};
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
     symbols::border,
     text::{Line, Text as WidgetText},
@@ -11,8 +11,8 @@ use ratatui::{
 };
 
 use super::{
-    app::{App, Focus, Output, Text},
-    command::HELP,
+    app::{App, Focus, Output},
+    output,
 };
 
 const QUERY_BUTTON: &str = "[ Query ]";
@@ -22,7 +22,6 @@ const DRAFT_KEYS_TITLE: &str = "Hotkeys (Vim-like)";
 const DRAFT_HINT_WIDTH: u16 = 42;
 const VIM_KEYS: &[(&str, &str)] = &[
     ("i / Esc", "Insert / Normal mode"),
-    ("", "Below are for Normal mode only"),
     ("v / V", "Select characters / lines"),
     ("h j k l", "Left / down / up / right"),
     ("w b e", "Next word / back / word end"),
@@ -73,13 +72,12 @@ pub(super) struct Areas {
 }
 
 impl Areas {
-    fn arrange(screen: Rect, app: &App) -> Self {
+    fn arrange(screen: Rect, app: &App, keys_height: u16) -> Self {
         let header_height = if !app.editing() && screen.height >= 15 {
             6
         } else {
             1
         };
-        let keys_height = u16::from(screen.height >= 7);
         let status_height = u16::from(screen.height >= 5);
         let tab_height = u16::from(screen.height >= 8);
         let [header, tab_bar, body, command, status, keys] = Layout::vertical([
@@ -168,6 +166,10 @@ impl Areas {
             status,
             keys,
         }
+    }
+
+    pub fn output_inner(&self) -> Rect {
+        self.output.inner(Margin::new(1, 1))
     }
 
     pub fn tab_action(&self, point: Position) -> Option<TabAction> {
@@ -308,11 +310,15 @@ impl View {
     }
 
     pub fn draw(&self, frame: &mut Frame, app: &mut App) -> Areas {
-        let areas = Areas::arrange(frame.area(), app);
+        let screen = frame.area();
+        let mut keys = footer_keys(app, usize::from(screen.width));
+        let max_key_rows = usize::from(screen.height >= 7) + usize::from(screen.height >= 12);
+        keys.truncate(max_key_rows);
+        let areas = Areas::arrange(screen, app, keys.len() as u16);
         self.header(frame, &areas, app);
         self.tabs(frame, &areas, app);
         self.editor(frame, &areas, app);
-        self.output(frame, areas.output, app);
+        self.output(frame, &areas, app);
         self.command(frame, areas.command, app);
         let query_style = if app.editing() && app.active() {
             Style::new().dim()
@@ -328,22 +334,7 @@ impl View {
             Paragraph::new(display_text(&app.status())).style(self.style(Color::Yellow)),
             areas.status,
         );
-        let keys = if app.focus == Focus::Command && app.prompt.completion.is_some() {
-            "Tab / arrows Select   Enter Accept   Esc Dismiss"
-        } else if app.focus == Focus::Command {
-            "Shift+Tab Focus   Tab Complete   Up/Down History   quit Exit"
-        } else if app.focus == Focus::Editor
-            && app
-                .tabs
-                .current()
-                .is_some_and(|tab| tab.editor.completion.is_some())
-        {
-            "Tab / arrows Select   Enter Accept   Esc Dismiss"
-        } else if app.draft_is_normal() {
-            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close   Ctrl+P / Ctrl+N Tabs"
-        } else {
-            "Ctrl+R Run   Shift+Tab Focus   Ctrl+T New   Ctrl+C Close"
-        };
+        let keys = WidgetText::from(keys.into_iter().map(Line::from).collect::<Vec<_>>());
         frame.render_widget(Paragraph::new(keys).style(Style::new().dim()), areas.keys);
         self.prompt_popup(frame, &areas, app);
         areas
@@ -473,19 +464,11 @@ impl View {
             } else {
                 format!(" {DRAFT_KEYS_TITLE} ")
             };
-            let inner_width = usize::from(areas.draft_hint.width - 2);
             let lines: Vec<_> = VIM_KEYS
                 .iter()
                 .skip(offset)
                 .take(count)
-                .map(|(key, action)| {
-                    Line::from(if key.is_empty() {
-                        let tail = "─".repeat(inner_width.saturating_sub(action.len() + 4));
-                        format!("── {action} {tail}")
-                    } else {
-                        format!(" {key:<8} {action}")
-                    })
-                })
+                .map(|(key, action)| Line::from(format!(" {key:<8} {action}")))
                 .collect();
             frame.render_widget(Clear, areas.draft_hint);
             frame.render_widget(
@@ -616,10 +599,13 @@ impl View {
         frame.render_stateful_widget(list, popup, &mut state);
     }
 
-    fn output(&self, frame: &mut Frame, area: Rect, app: &App) {
+    fn output(&self, frame: &mut Frame, areas: &Areas, app: &mut App) {
+        let area = areas.output;
         if area.is_empty() {
             return;
         }
+        let inner = areas.output_inner();
+        app.panel_mut().prepare(inner);
         let panel = app.panel();
         let (label, color) = match &panel.output {
             Output::Welcome => ("Welcome", Color::Reset),
@@ -638,78 +624,24 @@ impl View {
             format!(" {label} ")
         };
         let block = self.block(title, app.focus == Focus::Output);
-        let inner = block.inner(area);
         frame.render_widget(block, area);
-
-        let limit = usize::from(inner.height);
-        let offset = panel
-            .scroll
-            .0
-            .min(panel.lines().saturating_sub(limit.max(1)));
-        let render = |text: &Text| {
-            display_text(
-                &text
-                    .remaining(offset)
-                    .lines()
-                    .take(limit)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-        };
-        let content =
-            match &panel.output {
-                Output::Welcome => WidgetText::from("Load a file or directory to start."),
-                Output::Empty => WidgetText::default(),
-                Output::Help => WidgetText::from(
-                    HELP.lines()
-                        .skip(offset)
-                        .take(limit)
-                        .map(Line::from)
-                        .collect::<Vec<_>>(),
-                ),
-                Output::Load(text)
-                | Output::Catalog(text)
-                | Output::Schema(text)
-                | Output::History(text) => WidgetText::from(render(text)),
-                Output::Results => WidgetText::from(panel.last_results.as_ref().map_or_else(
-                    || "Click Query or press Ctrl+R to run the draft.".into(),
-                    render,
-                )),
-                Output::Error(error) => {
-                    let mut lines = Vec::new();
-                    if offset < error.len() {
-                        lines.extend(
-                            error
-                                .remaining(offset)
-                                .lines()
-                                .take(limit)
-                                .map(|line| Line::from(display_text(line))),
-                        );
-                    }
-                    if let Some(previous) = &panel.last_results {
-                        if offset <= error.len() {
-                            lines.push(Line::default());
-                        }
-                        if offset <= error.len() + 1 {
-                            lines.push(Line::styled(
-                                format!("Last results · {}", panel.last_run),
-                                self.style(Color::Green).bold(),
-                            ));
-                        }
-                        let rows = previous.remaining(offset.saturating_sub(error.len() + 2));
-                        lines.extend(rows.lines().take(limit.saturating_sub(lines.len())).map(
-                            |line| Line::styled(display_text(line), self.style(Color::Green)),
-                        ));
-                    }
-                    WidgetText::from(lines)
-                }
-            };
-        frame.render_widget(
-            Paragraph::new(content)
-                .style(self.style(color))
-                .scroll((0, panel.scroll.1)),
-            inner,
-        );
+        let text = panel.text();
+        let lines: Vec<_> = panel
+            .wrapped
+            .rows
+            .iter()
+            .skip(panel.scroll)
+            .take(usize::from(inner.height))
+            .map(|row| {
+                let style = if panel.previous_start.is_some_and(|start| row.start >= start) {
+                    self.style(Color::Green)
+                } else {
+                    self.style(color)
+                };
+                output::line(text, row.clone(), &panel.selection, style)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(WidgetText::from(lines)), inner);
     }
 
     fn command(&self, frame: &mut Frame, area: Rect, app: &App) {
@@ -759,6 +691,66 @@ impl View {
     }
 }
 
+fn footer_keys(app: &App, width: usize) -> Vec<String> {
+    let mut shortcuts = vec![
+        ("quit Exit", "quit Exit"),
+        ("Shift+Tab Focus", "Shift+Tab"),
+        ("Ctrl+T New tab", "Ctrl+T New"),
+    ];
+    if app.editing() {
+        shortcuts.push(("Ctrl+D Close tab", "Ctrl+D Close"));
+    }
+    if app.tabs.items.len() > 1 {
+        shortcuts.push(("Ctrl+N/P Navigate tabs", "Ctrl+N/P Tabs"));
+    }
+    if app.editing() || app.focus == Focus::Output {
+        shortcuts.push(("Ctrl+A Select all", "Ctrl+A Select all"));
+    }
+
+    let full_width = shortcuts
+        .iter()
+        .map(|(full, _)| full.len() + 2)
+        .sum::<usize>()
+        - 2;
+    let mut lines = vec![String::new()];
+    for (full, compact) in shortcuts {
+        let hint = if full_width <= width { full } else { compact };
+        if !append_footer_hint(lines.last_mut().unwrap(), hint, width) {
+            lines.push(hint.into());
+        }
+    }
+    let context: &[&str] = match app.focus {
+        Focus::Command if app.prompt.completion.is_some() => {
+            &["Tab / arrows Select", "Enter Accept", "Esc Clear"]
+        }
+        Focus::Command => &["Tab Complete", "Up/Down History", "Esc Clear"],
+        Focus::Editor
+            if app
+                .tabs
+                .current()
+                .is_some_and(|tab| tab.editor.completion.is_some()) =>
+        {
+            &["Tab / arrows Select", "Enter Accept", "Esc Dismiss"]
+        }
+        Focus::Editor => &["Ctrl+R Run", "Ctrl+C Copy", "Ctrl+V Paste"],
+        Focus::Output => &["Ctrl+C Copy"],
+    };
+    for hint in context {
+        append_footer_hint(lines.last_mut().unwrap(), hint, width);
+    }
+    lines
+}
+
+fn append_footer_hint(line: &mut String, hint: &str, width: usize) -> bool {
+    let separator = if line.is_empty() { "" } else { "  " };
+    if line.len() + separator.len() + hint.len() > width {
+        return false;
+    }
+    line.push_str(separator);
+    line.push_str(hint);
+    true
+}
+
 fn display_text(text: &str) -> String {
     text.chars()
         .map(|ch| {
@@ -769,4 +761,65 @@ fn display_text(text: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_preserves_requested_shortcuts_at_desktop_and_narrow_widths() {
+        let mut app = App::new().unwrap();
+        let welcome = footer_keys(&app, 80).join(" ");
+        assert!(welcome.contains("quit Exit"));
+        assert!(welcome.contains("Ctrl+T"));
+        assert!(!welcome.contains("Ctrl+D"));
+        assert!(!welcome.contains("Ctrl+N"));
+
+        app.tabs.open();
+        let single = footer_keys(&app, 80).join(" ");
+        assert!(single.contains("Ctrl+D Close"));
+        assert!(single.contains("Ctrl+A"));
+        assert!(!single.contains("Ctrl+N"));
+
+        app.tabs.open();
+        app.focus = Focus::Output;
+        for width in [55, 80, 120] {
+            let lines = footer_keys(&app, width);
+            let multiple = lines.join(" ");
+            assert!(lines.len() <= 2);
+            assert!(lines.iter().all(|line| line.len() <= width));
+            for shortcut in [
+                "quit Exit",
+                "Shift+Tab",
+                "Ctrl+A Select all",
+                "Ctrl+T",
+                "Ctrl+D",
+                "Ctrl+N/P",
+            ] {
+                assert!(multiple.contains(shortcut), "{multiple}");
+            }
+            for removed in ["Ctrl+Z", "Shift-click", "Arrows Scroll"] {
+                assert!(!multiple.contains(removed), "{multiple}");
+            }
+        }
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        let view = View::new();
+        terminal
+            .draw(|frame| {
+                view.draw(frame, &mut app);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Insert / Normal mode"));
+        assert!(!screen.contains("Below are for Normal mode only"));
+    }
 }

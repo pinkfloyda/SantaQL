@@ -138,13 +138,15 @@ The query returns EWR (120,835), JFK (111,279), and LGA (104,662). The hotel exa
 Type `.`, `{`, or `|` for suggestions. Use Tab to cycle and Enter to accept.
 Press `i` to enter Insert mode. Esc returns to Normal mode after closing any suggestion popup. Enter `quit` at the command prompt to exit.
 
-In a terminal, click **Query** or press Ctrl+R to run the draft. Shift+Tab cycles through the draft, output, and command prompt. Ctrl+T opens a tab and Ctrl+C closes the active tab. Use Ctrl+P for the previous tab and Ctrl+N for the next. Ctrl+] also moves to the next tab.
+In a terminal, click **Query** or press Ctrl+R to run the draft. Shift+Tab cycles through the draft, output, and command prompt. Ctrl+T opens a tab. Use Ctrl+P for the previous tab and Ctrl+N for the next. Ctrl+] also moves to the next tab.
 Each new tab opens with a **Hotkeys (Vim-like)** panel in the draft’s lower-right corner. It covers movement, editing, and Visual mode with `v` for characters and Shift+V for lines. Scroll over the panel to see more commands. Click **[x]** to hide it or **[ Hotkeys ]** to reopen it.
 In Normal mode, cuts and yanks use the same paste buffer. Use `d$` to cut to the end of the line or `dw` to cut up to the next word, including intervening spaces. Use `p` and `P` to paste after or before the cursor. Whole lines paste below or above the current line.
 
 - Enter `clear` or press Ctrl+L to clear the current output pane.
 - Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.
-- Press Up and Down at the command prompt to browse history. Enter reruns the selected command. Esc restores anything you were typing.
+- Press Up and Down at the command prompt to browse history. Enter reruns the selected command.
+
+Starting in v0.0.4, Ctrl+D closes the active tab and Esc clears the command prompt. Results wrap to the output pane width. Drag or Shift-click to select a range, then right-click to copy it. Ctrl+A, Ctrl+C, and Ctrl+V select all, copy, and paste. On macOS, Command+A, Command+C, and Command+V also work when the terminal forwards them. Interactive loads sample CSV and JSON for schema inference. Queries still read all rows.
 
 Tabs have separate drafts and results and share the loaded catalog.
 Press Tab after `load` to complete a folder or data file, or after `schema` to complete a loaded table name.

@@ -110,7 +110,7 @@ DisableForwarding yes
                 os.write(master, b"\x1b[200~Hotel { name } | order by name\x1b[201~\x12")
                 wait_for(b"Harbor")
                 wait_for(b"Park")
-                os.write(master, b"\x03quit\r")
+                os.write(master, b"\x1b[20~quit\r")
                 wait_for(b"\x1b[?1049l")
                 assert process.wait(timeout=10) == 0
             finally:
@@ -124,7 +124,7 @@ DisableForwarding yes
                 daemon.terminate()
                 daemon.wait(timeout=5)
 
-    print("OpenSSH smoke test passed: batch JSON, PTY startup, Ctrl+R, Ctrl+C and terminal restoration.")
+    print("OpenSSH smoke test passed: batch JSON, PTY startup, Ctrl+R, F9 and terminal restoration.")
 
 
 if __name__ == "__main__":

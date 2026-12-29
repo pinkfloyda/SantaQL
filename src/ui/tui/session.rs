@@ -154,7 +154,7 @@ impl Session {
             }
             name = format!("{stem}_{suffix}");
         }
-        match self.database.register_file(&name, path) {
+        match self.database.register_sampled_file(&name, path) {
             Ok(()) => {
                 let message = format!("Loaded {name} ({})", full_path.display());
                 self.paths.insert(name, full_path);
@@ -215,6 +215,58 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn loading_samples_json_arrays_and_jsonl_without_limiting_query_rows() {
+        let temp = TempDir::new();
+        let early = r#"{"id":1}"#;
+        let late = r#"{"id":2,"late":true}"#;
+        let rows = [vec![early; 2048], vec![late]].concat();
+        let mut session = Session {
+            database: Database::new().unwrap(),
+            paths: BTreeMap::new(),
+        };
+        for (name, filename, contents) in [
+            ("Array", "Array.json", format!("[{}]", rows.join(","))),
+            ("Lines", "Lines.jsonl", rows.join("\n")),
+        ] {
+            let path = temp.0.join(filename);
+            fs::write(&path, contents).unwrap();
+            assert!(session.load_file(&path).starts_with("Loaded"));
+            assert_eq!(session.database.catalog()[name].len(), 1);
+            assert_eq!(
+                session.query(&format!("{name} {{ id }}")).unwrap().rows,
+                rows.len()
+            );
+            let mut full = Database::new().unwrap();
+            full.register_file(name, &path).unwrap();
+            assert_eq!(full.catalog()[name].len(), 2);
+        }
+    }
+
+    #[test]
+    fn loading_csv_samples_schema_but_queries_the_entire_file() {
+        let temp = TempDir::new();
+        let path = temp.0.join("Values.csv");
+        fs::write(&path, format!("units\n{}", "1\n".repeat(3000))).unwrap();
+        let mut session = Session {
+            database: Database::new().unwrap(),
+            paths: BTreeMap::new(),
+        };
+        assert!(session.load_file(&path).starts_with("Loaded"));
+        let query = "Values | stats { units: sum(units) }";
+        let plan = session.database.plan(query).unwrap();
+        assert!(
+            session
+                .database
+                .sql(&plan)
+                .unwrap()
+                .contains("sample_size = 2048")
+        );
+        let rows: serde_json::Value =
+            serde_json::from_str(&session.query(query).unwrap().json).unwrap();
+        assert_eq!(rows, serde_json::json!([{"units": 3000}]));
     }
 
     #[test]

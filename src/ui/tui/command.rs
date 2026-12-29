@@ -20,8 +20,8 @@ quit            Exit the workspace
 
 Use quotes around a path with spaces. Click Query on the welcome screen to open a draft.
 Click Query or press Ctrl+R to run the draft. Shift+Tab cycles focus.
-Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+C to close it.
-Press Tab after load or schema for paths or table names.
+Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+D to close it.
+Press Tab after load or schema for paths or table names. Esc clears the prompt.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, v to select text, and V to select lines.
 In Normal mode, use : for commands.
@@ -34,7 +34,10 @@ Use dw to cut up to the next word, including intervening spaces.
 Use d$ to cut to line end and dd to cut the current line.
 Yank with yy/yw/y$. Use p/P to paste after/before the cursor or below/above for whole lines.
 In a suggestion list, Tab or arrows select, Enter accepts, and Esc dismisses.
-Ctrl+Space requests suggestions. Use arrows or hjkl to scroll the output.";
+Ctrl+Space requests suggestions. Use Up / Down or j / k to scroll the output.
+Drag or Shift-click to select in either pane. Use Ctrl+A / Ctrl+C / Ctrl+V to select all, copy, or paste.
+On macOS, Command+A / Command+C / Command+V also work when forwarded.
+Right-click to copy the selection. If needed, use the terminal's Paste command.";
 
 pub(super) enum Command<'a> {
     Load(PathBuf),
@@ -107,14 +110,17 @@ pub(super) struct Prompt {
 
 impl Prompt {
     pub fn key(&mut self, key: KeyCode) {
+        if key == KeyCode::Esc {
+            self.completion = None;
+            self.finish_browsing();
+            self.chars.clear();
+            self.cursor = 0;
+            return;
+        }
         if let Some(completion) = &mut self.completion {
             match key {
                 KeyCode::Up | KeyCode::Down => {
                     completion.step(key == KeyCode::Down);
-                    return;
-                }
-                KeyCode::Esc => {
-                    self.completion = None;
                     return;
                 }
                 _ => self.completion = None,
@@ -123,7 +129,6 @@ impl Prompt {
         match key {
             KeyCode::Up => self.older(),
             KeyCode::Down => self.newer(),
-            KeyCode::Esc => self.dismiss_history(),
             KeyCode::Char(ch) => {
                 self.finish_browsing();
                 self.chars.insert(self.cursor, ch);
@@ -241,6 +246,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn escape_clears_the_command_even_with_suggestions_open() {
+        let catalog = Catalog::from([("Hotel".into(), vec![]), ("Hostel".into(), vec![])]);
+        let mut prompt = Prompt::default();
+        prompt.paste("schema H");
+        prompt.complete(&catalog);
+        assert!(prompt.completion.is_some());
+        prompt.key(KeyCode::Esc);
+        assert!(prompt.completion.is_none());
+        assert!(prompt.text().is_empty());
+        assert_eq!(prompt.cursor, 0);
+    }
+
+    #[test]
     fn table_completion_cycles_and_preserves_table_names_with_spaces() {
         let catalog = Catalog::from([("Hotel".into(), vec![]), ("Hotel Archive".into(), vec![])]);
         let mut prompt = Prompt::default();
@@ -308,7 +326,7 @@ mod tests {
         assert_eq!(prompt.cursor, cursor);
         prompt.key(KeyCode::Up);
         prompt.key(KeyCode::Esc);
-        assert_eq!(prompt.text(), "load hôt");
+        assert_eq!(prompt.text(), "");
         prompt.key(KeyCode::Up);
         assert_eq!(prompt.submit(), "schema Hotel");
         assert_eq!(prompt.entries, ["catalog", "schema Hotel"]);

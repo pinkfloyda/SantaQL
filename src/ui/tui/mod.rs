@@ -1,7 +1,9 @@
 mod app;
+mod clipboard;
 mod command;
 mod completion;
 mod editor;
+mod output;
 mod prompt_completion;
 mod session;
 mod tabs;

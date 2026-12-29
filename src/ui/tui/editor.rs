@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use edtui::{
     EditorEventHandler, EditorMode, EditorState, Index2, RowIndex,
     actions::{
@@ -73,6 +73,30 @@ impl Editor {
             .map(|row| row.iter().collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    pub fn select_all(&mut self) {
+        self.completion = None;
+        self.yank_start = None;
+        let lines = &self.state.lines;
+        if lines.len() <= 1 && lines.last_row().is_none_or(Vec::is_empty) {
+            return;
+        }
+        let row = lines.last_row_index();
+        let end = Index2::new(row, lines.last_col_index(row));
+        self.state.execute(SwitchMode(EditorMode::Normal));
+        self.state.execute(SwitchMode(EditorMode::Visual));
+        if let Some(selection) = &mut self.state.selection {
+            selection.start = Index2::new(0, 0);
+            selection.end = end;
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.state
+            .selection
+            .as_ref()
+            .map(|selection| selection.copy_from(&self.state.lines).into())
     }
 
     fn before_cursor(&self) -> String {
@@ -192,8 +216,14 @@ impl Editor {
         self.completion = None;
     }
 
-    pub fn mouse(&mut self, mouse: MouseEvent) {
+    pub fn mouse(&mut self, mut mouse: MouseEvent) {
         self.completion = None;
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && mouse.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            // Use the editor's drag mapping to extend from its cursor or current selection.
+            mouse.kind = MouseEventKind::Drag(MouseButton::Left);
+        }
         self.handler.on_mouse_event(mouse, &mut self.state);
     }
 }
@@ -205,6 +235,51 @@ mod tests {
 
     fn press(editor: &mut Editor, catalog: &Catalog, code: KeyCode) {
         editor.key(KeyEvent::new(code, KeyModifiers::NONE), catalog);
+    }
+
+    #[test]
+    fn draft_shift_click_extends_from_the_original_click_across_lines() {
+        use edtui::EditorView;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut editor = Editor::new();
+        editor.open(&Catalog::new());
+        editor.paste("first\nsecond\nthird");
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(EditorView::new(&mut editor.state), frame.area()))
+            .unwrap();
+
+        let left = MouseButton::Left;
+        editor.mouse(MouseEvent {
+            kind: MouseEventKind::Down(left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        editor.mouse(MouseEvent {
+            kind: MouseEventKind::Up(left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        editor.mouse(MouseEvent {
+            kind: MouseEventKind::Down(left),
+            column: 3,
+            row: 2,
+            modifiers: KeyModifiers::SHIFT,
+        });
+        assert_eq!(
+            editor.selected_text().as_deref(),
+            Some("irst\nsecond\nthir")
+        );
+        editor.mouse(MouseEvent {
+            kind: MouseEventKind::Down(left),
+            column: 2,
+            row: 1,
+            modifiers: KeyModifiers::SHIFT,
+        });
+        assert_eq!(editor.selected_text().as_deref(), Some("irst\nsec"));
     }
 
     #[test]

@@ -9,10 +9,14 @@ This is the agreed behavior for the terminal workspace, the GitHub Pages homepag
 - The welcome screen shows the three-line Santa hat above `{SantaQL}` and the installed version. Use green branding with a standard terminal color fallback. Honor `NO_COLOR`.
 - Keep `load`, `catalog`, and `schema` at the command prompt. Repeated loads share one catalog across tabs. Reusing a canonical path keeps its assigned name. A different file with the same stem gets a numeric suffix.
 - Keep file and directory completion after `load` and relation completion after `schema`. Tab completes or cycles matches, arrows navigate the suggestions, and Enter accepts. Up and Down browse command history when the completion menu is closed.
+- Esc clears the command prompt and closes its suggestions or history picker.
+- Infer interactive CSV and JSON schemas from a sample of up to 2,048 rows. Use Parquet metadata and honor JSON schema sidecars. Queries still read the complete source. Fields and types outside the sample may require a JSON schema sidecar or full batch inference.
 
 ### Drafts, tabs, and shortcuts
 
 Each tab owns its draft and last successful result. Switch tabs without losing either. Show the draft on the left and JSON results on the right when both fit. Stack them in narrower terminals and use one focused pane in short terminals. A failed query keeps the draft and the last successful results available.
+
+Wrap output to the pane width. Drag to select text, or click once and Shift-click to extend the selection from that point. Use Ctrl+A to select the whole focused draft or output and Ctrl+C or right-click to copy the selection. Ctrl+V pastes into drafts and the command prompt. Accept the equivalent Command shortcuts when forwarded by the terminal. Copy preserves original line breaks. Over SSH, use the terminal's Paste command and enable OSC 52 for clipboard writes.
 
 Click **Query** on the welcome screen to open the editor. In a draft, put **Query** at the top-right of that pane. Click it or use Ctrl+R to run the draft. Keep **[+]** and the tab’s **[x]** as mouse controls.
 
@@ -21,18 +25,18 @@ Click **Query** on the welcome screen to open the editor. In a draft, put **Quer
 | Ctrl+T | Open a new query tab |
 | Ctrl+R | Run the current draft |
 | Shift+Tab | Cycle focus between the draft, output, and prompt |
-| Ctrl+C | Close the current tab and return to the welcome screen after the last tab closes |
+| Ctrl+D | Close the current tab and return to the welcome screen after the last tab closes |
 | Ctrl+P | Switch to the previous tab |
 | Ctrl+N or Ctrl+] | Switch to the next tab |
 
-The prompt command `quit` exits the workspace. Ctrl+C on the welcome screen leaves it open. Preserve Esc as the editor mode and suggestion dismissal key. Plain angle brackets, square brackets, and plus signs belong to the query while editing.
+The footer shows Shift+Tab for focus, Ctrl+A for pane selection, Ctrl+T for a new tab, and `quit` to exit. Show Ctrl+D while a tab is open and Ctrl+N/P when there are multiple tabs. Preserve Esc as the editor mode and suggestion dismissal key. Plain angle brackets, square brackets, and plus signs belong to the query while editing.
 
 For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`. Legacy Ctrl+] arrives as `0x1d`. Preserve literal angle brackets when typing comparisons in the draft. [Terminal keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/#legacy-ctrl-mapping-of-ascii-keys)
 
 ### Vim Hotkeys panel
 
 - Open a fresh **Hotkeys (Vim-like)** guide for each new draft in the draft pane’s lower-right corner. Share the bottom and right border with the draft. Use regular-weight white text on a darker shade of the focus color, with a terminal palette fallback.
-- Put `i` and Esc first. Below them, draw a full-width separator labeled **Below are for Normal mode only**. Show `v` and `V` for character and line selection, and distinguish **VISUAL** from **VISUAL LINE** in the draft title.
+- Put `i` and Esc first, followed by `v` and `V` for character and line selection. Distinguish **VISUAL** from **VISUAL LINE** in the draft title.
 - Keep the guide about Vim movement and editing. Include `h j k l`, `w b e`, `0` and `$`, `gg` and `G`, `O` and `o` for lines before and after the current line, and `A` for appending at line end. Show `dw` for cutting through intervening spaces before the next word, `d$` for cutting to line end, and `dd` for cutting the current line. Include yank, `p` and `P` for pasting after and before the cursor, and undo.
 - Keep the draft usable with the guide open. In shorter panes, scroll within the guide to see more. The guide’s **[x]** dismisses it for the current tab. **[ Hotkeys ]** reopens it.
 

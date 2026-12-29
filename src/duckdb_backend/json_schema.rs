@@ -1,5 +1,12 @@
-use std::{collections::BTreeMap, fs::File, io::BufReader, path::Path};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+};
 
+use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_json::Value;
 
 use super::io_error;
@@ -8,7 +15,7 @@ use crate::{
     plan::{Field, Kind, Schema, Type},
 };
 
-pub(super) fn read(path: &Path) -> Result<Schema> {
+pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
     let mut sidecar = path.to_owned();
     sidecar.set_extension("schema.json");
     if sidecar.is_file() {
@@ -20,24 +27,37 @@ pub(super) fn read(path: &Path) -> Result<Schema> {
             .map_err(|error| Error(format!("{}: {error}", sidecar.display())));
     }
 
-    let input = BufReader::new(File::open(path).map_err(io_error(path))?);
-    let stream = serde_json::Deserializer::from_reader(input).into_iter::<Value>();
+    let mut input = BufReader::new(File::open(path).map_err(io_error(path))?);
     let mut schema = Type::object(Vec::new(), false);
-    for value in stream {
-        let value = value.map_err(|error| Error(format!("{}: {error}", path.display())))?;
-        let records = match value {
-            Value::Array(records) => records,
-            value => vec![value],
-        };
-        for record in records {
-            if !record.is_object() {
-                return error(format!(
-                    "{}: a relation requires JSON objects as rows",
-                    path.display()
-                ));
+    let source_error = |error: serde_json::Error| Error(format!("{}: {error}", path.display()));
+    if let Some(limit) = sample
+        && starts_with_array(&mut input).map_err(io_error(path))?
+    {
+        let mut complete = false;
+        let result = serde_json::Deserializer::from_reader(input).deserialize_seq(ArraySample {
+            schema: &mut schema,
+            limit,
+            complete: &mut complete,
+        });
+        if !complete {
+            result.map_err(source_error)?;
+        }
+    } else {
+        let stream = serde_json::Deserializer::from_reader(input).into_iter::<Value>();
+        let mut remaining = sample.unwrap_or(usize::MAX);
+        for value in stream.take(remaining) {
+            let records = match value.map_err(source_error)? {
+                Value::Array(records) => records,
+                value => vec![value],
+            };
+            for record in records.into_iter().take(remaining) {
+                add_record(&mut schema, record)
+                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+                remaining -= 1;
             }
-            schema = merge(schema, inferred(record)?)
-                .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     let fields = object(schema)?;
@@ -49,6 +69,56 @@ pub(super) fn read(path: &Path) -> Result<Schema> {
         ));
     }
     Ok(fields)
+}
+
+fn starts_with_array(input: &mut impl BufRead) -> std::io::Result<bool> {
+    loop {
+        let buffer = input.fill_buf()?;
+        if let Some(byte) = buffer.iter().find(|byte| !byte.is_ascii_whitespace()) {
+            return Ok(*byte == b'[');
+        }
+        if buffer.is_empty() {
+            return Ok(false);
+        }
+        let consumed = buffer.len();
+        input.consume(consumed);
+    }
+}
+
+fn add_record(schema: &mut Type, record: Value) -> Result<()> {
+    if !record.is_object() {
+        return error("a relation requires JSON objects as rows");
+    }
+    let record = inferred(record)?;
+    let previous = std::mem::replace(schema, Type::new(Kind::Null, true));
+    *schema = merge(previous, record)?;
+    Ok(())
+}
+
+struct ArraySample<'a> {
+    schema: &'a mut Type,
+    limit: usize,
+    complete: &'a mut bool,
+}
+
+impl<'de> Visitor<'de> for ArraySample<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of JSON records")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut records: A) -> std::result::Result<(), A::Error> {
+        for _ in 0..self.limit {
+            let Some(record) = records.next_element()? else {
+                return Ok(());
+            };
+            add_record(self.schema, record).map_err(A::Error::custom)?;
+        }
+        // Stop the deserializer here so it never visits the unsampled part of the array.
+        *self.complete = true;
+        Err(A::Error::custom("schema sample complete"))
+    }
 }
 
 fn object(ty: Type) -> Result<Schema> {

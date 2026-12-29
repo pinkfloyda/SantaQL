@@ -1,4 +1,5 @@
 use std::{
+    ops::Range,
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, TryRecvError},
     time::Instant,
@@ -7,12 +8,14 @@ use std::{
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use santaql::Result;
 
 use super::{
     super::schema::{write_catalog, write_relation},
+    clipboard,
     command::{Command, HELP, Prompt},
+    output::Wrapped,
     session::{self, Job, QueryResults, Sources, Update},
     tabs::Tabs,
     view::{Areas, TabAction},
@@ -28,46 +31,25 @@ pub(super) enum Focus {
 pub(super) enum Output {
     Welcome,
     Empty,
-    Load(Text),
-    Catalog(Text),
-    Schema(Text),
+    Load(String),
+    Catalog(String),
+    Schema(String),
     Help,
-    History(Text),
+    History(String),
     Results,
-    Error(Text),
-}
-
-pub(super) struct Text {
-    body: String,
-    lines: Vec<usize>,
-}
-
-impl From<String> for Text {
-    fn from(body: String) -> Self {
-        let lines = std::iter::once(0)
-            .chain(body.match_indices('\n').map(|(index, _)| index + 1))
-            .collect();
-        Self { body, lines }
-    }
-}
-
-impl Text {
-    pub fn len(&self) -> usize {
-        self.lines.len()
-    }
-
-    pub fn remaining(&self, offset: usize) -> &str {
-        self.lines
-            .get(offset)
-            .map_or("", |&start| &self.body[start..])
-    }
+    Error(String),
 }
 
 pub(super) struct Panel {
     pub output: Output,
-    pub last_results: Option<Text>,
+    pub last_results: Option<String>,
     pub last_run: String,
-    pub scroll: (usize, u16),
+    pub scroll: usize,
+    pub wrapped: Wrapped,
+    pub selection: Range<usize>,
+    selection_anchor: Option<Range<usize>>,
+    dragging: bool,
+    pub previous_start: Option<usize>,
     status: String,
 }
 
@@ -77,7 +59,12 @@ impl Panel {
             output,
             last_results: None,
             last_run: String::new(),
-            scroll: (0, 0),
+            scroll: 0,
+            wrapped: Wrapped::default(),
+            selection: 0..0,
+            selection_anchor: None,
+            dragging: false,
+            previous_start: None,
             status: String::new(),
         }
     }
@@ -87,14 +74,26 @@ impl Panel {
     }
 
     fn show(&mut self, output: Output) {
-        self.scroll = (0, 0);
+        self.scroll = 0;
+        self.wrapped = Wrapped::default();
+        self.selection = 0..0;
+        self.selection_anchor = None;
+        self.dragging = false;
+        self.previous_start = None;
         self.output = output;
     }
 
     fn error(&mut self, message: impl Into<String>) {
-        let message = message.into();
+        let mut message = message.into();
         self.status = message.lines().next().unwrap_or("Error").into();
-        self.show(Output::Error(message.into()));
+        let previous_start = self.last_results.as_ref().map(|previous| {
+            message.push_str("\n\n");
+            let start = message.len();
+            message.push_str(&format!("Last results · {}\n{previous}", self.last_run));
+            start
+        });
+        self.show(Output::Error(message));
+        self.previous_start = previous_start;
     }
 
     fn results(&mut self, result: Result<QueryResults>) {
@@ -107,7 +106,7 @@ impl Panel {
                 let noun = if rows == 1 { "row" } else { "rows" };
                 self.last_run = format!("{rows} {noun} · {:.2}s", elapsed.as_secs_f64());
                 self.status = format!("{} · Shift+Tab to view", self.last_run);
-                self.last_results = Some(json.into());
+                self.last_results = Some(json);
                 self.show(Output::Results);
             }
             Err(error) => self.error(error.to_string()),
@@ -115,32 +114,97 @@ impl Panel {
     }
 
     fn scroll(&mut self, code: KeyCode, height: u16) {
-        let (row, col) = self.scroll;
-        let last = self.lines().saturating_sub(usize::from(height.max(1)));
+        let last = self
+            .wrapped
+            .rows
+            .len()
+            .saturating_sub(usize::from(height.max(1)));
         self.scroll = match code {
-            KeyCode::Up | KeyCode::Char('k') => (row.saturating_sub(1), col),
-            KeyCode::Down | KeyCode::Char('j') => (row.saturating_add(1).min(last), col),
-            KeyCode::Left | KeyCode::Char('h') => (row, col.saturating_sub(1)),
-            KeyCode::Right | KeyCode::Char('l') => (row, col.saturating_add(1)),
-            KeyCode::Home => (0, 0),
-            KeyCode::End => (last, col),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll.saturating_add(1).min(last),
+            KeyCode::PageUp => self.scroll.saturating_sub(usize::from(height)),
+            KeyCode::PageDown => self.scroll.saturating_add(usize::from(height)).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
+            KeyCode::Esc => {
+                self.selection = 0..0;
+                self.selection_anchor = None;
+                self.dragging = false;
+                self.scroll
+            }
             _ => self.scroll,
         };
     }
 
-    pub fn lines(&self) -> usize {
+    pub fn prepare(&mut self, inner: Rect) {
+        if self.wrapped.width != inner.width {
+            self.wrapped = Wrapped::new(self.text(), inner.width);
+        }
+        self.scroll = self.scroll.min(
+            self.wrapped
+                .rows
+                .len()
+                .saturating_sub(usize::from(inner.height.max(1))),
+        );
+    }
+
+    pub fn text(&self) -> &str {
         match &self.output {
             Output::Load(text)
             | Output::Catalog(text)
             | Output::Schema(text)
-            | Output::History(text) => text.len(),
-            Output::Error(text) => {
-                text.len() + self.last_results.as_ref().map_or(0, |rows| rows.len() + 2)
-            }
-            Output::Welcome | Output::Empty => 1,
-            Output::Help => HELP.lines().count(),
-            Output::Results => self.last_results.as_ref().map_or(1, Text::len),
+            | Output::History(text)
+            | Output::Error(text) => text,
+            Output::Welcome => "Load a file or directory to start.",
+            Output::Empty => "",
+            Output::Help => HELP,
+            Output::Results => self
+                .last_results
+                .as_deref()
+                .unwrap_or("Click Query or press Ctrl+R to run the draft."),
         }
+    }
+
+    fn hit(&self, point: Position, inner: Rect) -> Range<usize> {
+        self.wrapped.hit(
+            self.text(),
+            self.scroll + usize::from(point.y.clamp(inner.top(), inner.bottom() - 1) - inner.top()),
+            usize::from(point.x.clamp(inner.left(), inner.right() - 1) - inner.left()),
+        )
+    }
+
+    fn select(&mut self, mouse: MouseEvent, inner: Rect) {
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        let point = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dragging = true;
+                if !shift || self.selection_anchor.is_none() {
+                    self.selection = 0..0;
+                    self.selection_anchor = Some(self.hit(point, inner));
+                    return;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging => {}
+            MouseEventKind::Up(MouseButton::Left) if self.dragging => self.dragging = false,
+            _ => return,
+        }
+        if let Some(anchor) = &self.selection_anchor {
+            let hit = self.hit(point, inner);
+            if shift || hit != *anchor || !self.selection.is_empty() {
+                self.selection = anchor.start.min(hit.start)..anchor.end.max(hit.end);
+            }
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.selection = 0..self.text().len();
+        self.selection_anchor = Some(0..0);
+        self.dragging = false;
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        (!self.selection.is_empty()).then(|| &self.text()[self.selection.clone()])
     }
 }
 
@@ -196,7 +260,7 @@ impl App {
         self.tabs.current().map_or(&self.welcome, |tab| &tab.panel)
     }
 
-    fn panel_mut(&mut self) -> &mut Panel {
+    pub(super) fn panel_mut(&mut self) -> &mut Panel {
         self.tabs
             .current_mut()
             .map_or(&mut self.welcome, |tab| &mut tab.panel)
@@ -266,7 +330,7 @@ impl App {
                     self.panel_mut()
                 };
                 panel.status = status;
-                panel.show(Output::Load(report.into()));
+                panel.show(Output::Load(report));
             }
             Update::Results(result) => {
                 if let Some(busy) = self.busy.take()
@@ -288,21 +352,14 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key, areas),
             Event::Mouse(mouse) => self.mouse(mouse, areas),
-            Event::Paste(text) => match self.focus {
-                Focus::Command => self.prompt.paste(&text),
-                Focus::Editor => {
-                    if let Some(tab) = self.tabs.current_mut() {
-                        tab.editor.paste(&text);
-                    }
-                }
-                Focus::Output => {}
-            },
+            Event::Paste(text) => self.paste(&text),
             _ => {}
         }
     }
 
     fn key(&mut self, key: KeyEvent, areas: &Areas) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let clipboard_key = matches!(key.modifiers, KeyModifiers::CONTROL | KeyModifiers::SUPER);
         let normal_draft = self.draft_is_normal();
         if self.editing()
             && let Some(action) = tab_shortcut(key)
@@ -314,7 +371,29 @@ impl App {
             return;
         }
         match key.code {
-            KeyCode::Char('c') if ctrl => self.close_current(),
+            KeyCode::Char('a') if clipboard_key => match self.focus {
+                Focus::Editor => {
+                    if let Some(tab) = self.tabs.current_mut() {
+                        tab.editor.select_all();
+                    }
+                }
+                Focus::Output => self.panel_mut().select_all(),
+                Focus::Command => {}
+            },
+            KeyCode::Char('c' | 'C')
+                if (clipboard_key
+                    || key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT))
+                    && self.focus != Focus::Command =>
+            {
+                self.copy(self.focus);
+            }
+            KeyCode::Char('v') if clipboard_key && self.focus != Focus::Output => {
+                match clipboard::paste() {
+                    Ok(text) => self.paste(&text),
+                    Err(error) => self.panel_mut().status = format!("Could not paste: {error}"),
+                }
+            }
+            KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => self.close_current(),
             KeyCode::Char('l') if ctrl => self.clear(),
             KeyCode::Char('r') if ctrl => self.run_draft(),
             KeyCode::Char('t') if ctrl => self.tab_action(TabAction::New),
@@ -326,9 +405,9 @@ impl App {
             KeyCode::F(9) => self.close_current(),
             KeyCode::Char(':')
                 if normal_draft
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
             {
                 self.set_focus(Focus::Command);
             }
@@ -342,9 +421,9 @@ impl App {
                     self.prompt.complete(&self.sources.schemas);
                 }
                 Focus::Command
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
                 {
                     self.prompt.key(key.code);
                 }
@@ -372,6 +451,9 @@ impl App {
 
     fn set_focus(&mut self, focus: Focus) {
         self.focus = focus;
+        if focus != Focus::Output {
+            self.panel_mut().dragging = false;
+        }
         if focus != Focus::Command {
             self.prompt.dismiss_popup();
         }
@@ -387,6 +469,27 @@ impl App {
         let left_click = mouse.kind == MouseEventKind::Down(MouseButton::Left);
         if left_click && let Some(action) = areas.tab_action(point) {
             self.tab_action(action);
+            return;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+            if areas.editor.contains(point) {
+                self.copy(Focus::Editor);
+                return;
+            }
+            if areas.output.contains(point) {
+                self.copy(Focus::Output);
+                return;
+            }
+        }
+        let inner = areas.output_inner();
+        if !inner.is_empty()
+            && self.panel().dragging
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)
+            )
+        {
+            self.panel_mut().select(mouse, inner);
             return;
         }
         if left_click && areas.query_button.contains(point) {
@@ -422,7 +525,12 @@ impl App {
         }
         if areas.output.contains(point) {
             match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => self.set_focus(Focus::Output),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.set_focus(Focus::Output);
+                    if inner.contains(point) {
+                        self.panel_mut().select(mouse, inner);
+                    }
+                }
                 MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                     let direction = if mouse.kind == MouseEventKind::ScrollUp {
                         KeyCode::Up
@@ -441,10 +549,51 @@ impl App {
                 self.set_focus(Focus::Editor);
             }
             if self.focus == Focus::Editor
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left)
+                        | MouseEventKind::Up(MouseButton::Left)
+                        | MouseEventKind::Drag(MouseButton::Left)
+                        | MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                )
                 && let Some(tab) = self.tabs.current_mut()
             {
                 tab.editor.mouse(mouse);
             }
+        }
+    }
+
+    fn copy(&mut self, focus: Focus) {
+        let text = match focus {
+            Focus::Editor => self
+                .tabs
+                .current()
+                .and_then(|tab| tab.editor.selected_text()),
+            Focus::Output => self.panel().selected_text().map(str::to_owned),
+            Focus::Command => None,
+        };
+        self.panel_mut().status = match text {
+            Some(text) if !text.is_empty() => match clipboard::copy(&text) {
+                Ok(message) => message.into(),
+                Err(error) => format!("Could not copy text: {error}"),
+            },
+            _ => "Select text to copy".into(),
+        };
+    }
+
+    fn paste(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.focus {
+            Focus::Command => self.prompt.paste(text),
+            Focus::Editor => {
+                if let Some(tab) = self.tabs.current_mut() {
+                    tab.editor.paste(text);
+                }
+            }
+            Focus::Output => {}
         }
     }
 
@@ -468,7 +617,7 @@ impl App {
                 } else {
                     catalog
                 };
-                Output::Catalog(text.into())
+                Output::Catalog(text)
             }
             Ok(Some(Command::Schema(name))) => match self.schema(name) {
                 Ok(output) => output,
@@ -479,7 +628,7 @@ impl App {
             Ok(Some(Command::Close)) => return self.close_current(),
             Ok(Some(Command::Tab(id))) => return self.tab_action(TabAction::Select(id)),
             Ok(Some(Command::Clear)) => return self.clear(),
-            Ok(Some(Command::History)) => Output::History(self.prompt.entries.join("\n").into()),
+            Ok(Some(Command::History)) => Output::History(self.prompt.entries.join("\n")),
             Ok(Some(Command::Help)) => Output::Help,
             Ok(Some(Command::Quit)) => {
                 self.quit = true;
@@ -508,7 +657,7 @@ impl App {
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        Ok(Output::Schema(text.into()))
+        Ok(Output::Schema(text))
     }
 
     fn clear(&mut self) {
@@ -626,6 +775,110 @@ fn tab_shortcut(key: KeyEvent) -> Option<TabAction> {
 mod tests {
     use super::*;
 
+    fn left_mouse(
+        kind: MouseEventKind,
+        column: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+    ) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn output_mouse_selection_copies_unwrapped_text_and_can_scroll_past_a_wrap() {
+        let mut panel = Panel::new(Output::History("hello world\nnext".into()));
+        let area = Rect::new(10, 4, 6, 2);
+        panel.prepare(area);
+        let left = MouseButton::Left;
+        panel.select(
+            left_mouse(MouseEventKind::Down(left), 12, 4, KeyModifiers::NONE),
+            area,
+        );
+        panel.select(
+            left_mouse(MouseEventKind::Drag(left), 12, 5, KeyModifiers::NONE),
+            area,
+        );
+        panel.select(
+            left_mouse(MouseEventKind::Up(left), 12, 5, KeyModifiers::NONE),
+            area,
+        );
+        assert_eq!(panel.selected_text(), Some("llo wor"));
+        panel.scroll(KeyCode::End, area.height);
+        assert_eq!(panel.scroll, 1);
+        panel.prepare(Rect::new(10, 4, 12, 2));
+        assert_eq!(panel.scroll, 0);
+        assert_eq!(panel.selected_text(), Some("llo wor"));
+        panel.select_all();
+        assert_eq!(panel.selected_text(), Some("hello world\nnext"));
+    }
+
+    #[test]
+    fn output_shift_click_extends_from_the_original_click_across_wrapping_and_scroll() {
+        let mut panel = Panel::new(Output::History("hello world\nnext".into()));
+        let area = Rect::new(10, 4, 6, 2);
+        let left = MouseButton::Left;
+        panel.prepare(area);
+        panel.select(
+            left_mouse(MouseEventKind::Down(left), 12, 4, KeyModifiers::NONE),
+            area,
+        );
+        panel.select(
+            left_mouse(MouseEventKind::Up(left), 12, 4, KeyModifiers::NONE),
+            area,
+        );
+        assert_eq!(panel.selected_text(), None);
+
+        panel.scroll(KeyCode::End, area.height);
+        panel.select(
+            left_mouse(MouseEventKind::Down(left), 11, 5, KeyModifiers::SHIFT),
+            area,
+        );
+        panel.select(
+            left_mouse(MouseEventKind::Up(left), 11, 5, KeyModifiers::SHIFT),
+            area,
+        );
+        assert_eq!(panel.selected_text(), Some("llo world\nne"));
+        panel.select(
+            left_mouse(MouseEventKind::Down(left), 12, 4, KeyModifiers::SHIFT),
+            area,
+        );
+        assert_eq!(panel.selected_text(), Some("llo wor"));
+    }
+
+    #[test]
+    fn control_and_command_a_select_the_whole_focused_pane() {
+        let mut app = App::new().unwrap();
+        app.open_editor();
+        let areas = Areas::default();
+        let draft = "Hotel {\n    name,\n}\n";
+        app.event(Event::Paste(draft.into()), &areas);
+        let select = |app: &mut App, modifier| {
+            app.event(
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), modifier)),
+                &areas,
+            );
+        };
+
+        select(&mut app, KeyModifiers::SUPER);
+        let editor = &app.tabs.current().unwrap().editor;
+        assert_eq!(editor.state.mode, edtui::EditorMode::Visual);
+        assert_eq!(editor.selected_text().as_deref(), Some(draft));
+        assert_eq!(app.panel().selected_text(), None);
+
+        app.set_focus(Focus::Output);
+        app.panel_mut()
+            .show(Output::History("hello world\nnext".into()));
+        app.panel_mut().prepare(Rect::new(0, 0, 5, 1));
+        app.panel_mut().scroll(KeyCode::End, 1);
+        select(&mut app, KeyModifiers::CONTROL);
+        assert_eq!(app.panel().selected_text(), Some("hello world\nnext"));
+    }
+
     fn running(tab_id: usize) -> Busy {
         Busy {
             started: Instant::now(),
@@ -685,10 +938,10 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_cycles_focus_and_ctrl_c_closes_the_tab() {
+    fn shift_tab_cycles_focus_and_ctrl_d_closes_the_tab() {
         let mut app = App::new().unwrap();
         let areas = Areas::default();
-        let close = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let close = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
         app.event(Event::Key(close), &areas);
         assert!(!app.quit);
 
@@ -704,10 +957,57 @@ mod tests {
         );
         assert!(app.focus == Focus::Editor);
 
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &areas,
+        );
+        assert!(app.editing());
+        assert_eq!(app.status(), "Select text to copy");
         app.event(Event::Key(close), &areas);
         assert!(!app.editing());
         assert!(!app.quit);
         assert!(app.focus == Focus::Command);
+    }
+
+    #[test]
+    fn terminal_paste_replaces_a_selected_draft_and_leaves_output_read_only() {
+        let mut app = App::new().unwrap();
+        let areas = Areas::default();
+        app.open_editor();
+        app.event(Event::Paste("Hotel {\n    name,\n}\n".into()), &areas);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            &areas,
+        );
+        app.event(Event::Paste("Hotel { id }\r\n".into()), &areas);
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "Hotel { id }\n");
+
+        app.set_focus(Focus::Output);
+        app.event(Event::Paste("ignored".into()), &areas);
+        assert_eq!(app.tabs.current().unwrap().editor.text(), "Hotel { id }\n");
+        app.set_focus(Focus::Command);
+        app.event(Event::Paste("catalog".into()), &areas);
+        assert_eq!(app.prompt.text(), "catalog");
+    }
+
+    #[test]
+    fn quit_is_explicit_and_ctrl_z_does_not_exit() {
+        let mut app = App::new().unwrap();
+        app.open_editor();
+        let ctrl_z = Event::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+
+        for focus in [Focus::Command, Focus::Editor, Focus::Output] {
+            app.set_focus(focus);
+            app.event(ctrl_z.clone(), &Areas::default());
+            assert!(!app.quit);
+        }
+        app.set_focus(Focus::Command);
+        app.event(Event::Paste("quit".into()), &Areas::default());
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &Areas::default(),
+        );
+        assert!(app.quit);
     }
 
     #[test]
@@ -723,10 +1023,7 @@ mod tests {
         })));
         assert!(app.panel().last_results.is_none());
         app.tab_action(TabAction::Select(1));
-        assert_eq!(
-            app.panel().last_results.as_ref().unwrap().remaining(0),
-            "[42]"
-        );
+        assert_eq!(app.panel().last_results.as_deref().unwrap(), "[42]");
 
         app.busy = Some(running(1));
         app.close_current();

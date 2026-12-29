@@ -66,19 +66,38 @@ impl Database {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error(format!("file name must be valid UTF-8: {}", path.display())))?
                 .to_owned();
-            database.register(&name, &path, format)?;
+            database.register(&name, &path, format, None)?;
         }
         Ok(database)
     }
 
     pub fn register_file(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        let format = Format::of(path)
-            .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
-        self.register(name, path, format)
+        self.register_file_with_sample(name, path.as_ref(), None)
     }
 
-    fn register(&mut self, name: &str, path: &Path, format: Format) -> Result<()> {
+    /// Infer an interactive source from at most a sample of its rows.
+    pub fn register_sampled_file(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
+        self.register_file_with_sample(name, path.as_ref(), Some(2048))
+    }
+
+    fn register_file_with_sample(
+        &mut self,
+        name: &str,
+        path: &Path,
+        sample: Option<usize>,
+    ) -> Result<()> {
+        let format = Format::of(path)
+            .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
+        self.register(name, path, format, sample)
+    }
+
+    fn register(
+        &mut self,
+        name: &str,
+        path: &Path,
+        format: Format,
+        sample: Option<usize>,
+    ) -> Result<()> {
         if self.catalog.contains_key(name) {
             return error(format!(
                 "duplicate source name {name:?} while registering {}",
@@ -92,8 +111,9 @@ impl Database {
         let filename = sql::string(&literal_glob(path_text));
         let (source, schema) = match format {
             Format::Csv => {
+                let sample_size = sample.map_or(-1, |rows| rows as i64);
                 let source = format!(
-                    "read_csv_auto({filename}, header = true, sample_size = -1, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR'])"
+                    "read_csv_auto({filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR'])"
                 );
                 let schema = self
                     .inspect(&source)
@@ -108,7 +128,7 @@ impl Database {
                 (source, schema)
             }
             Format::Json => {
-                let schema = json_schema::read(&path)?;
+                let schema = json_schema::read(&path, sample)?;
                 validate_schema(&schema)?;
                 let columns = schema
                     .iter()

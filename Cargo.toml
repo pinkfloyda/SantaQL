@@ -1,6 +1,6 @@
 [package]
 name = "santaql"
-version = "0.5.0"
+version = "0.0.6"
 edition = "2024"
 description = "A typed, read-only query language for tables and nested data"
 license = "MIT"

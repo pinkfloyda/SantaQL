@@ -25,6 +25,7 @@ def check(binary, data):
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
     user = getpass.getuser()
     linux = sys.platform.startswith("linux")
+    sudo = ["sudo", "-n"] if linux and os.geteuid() != 0 else []
     with tempfile.TemporaryDirectory(prefix="santaql-ssh-") as directory:
         root = Path(directory)
         for name in ("client", "host"):
@@ -34,9 +35,10 @@ def check(binary, data):
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         config = root / "sshd_config"
+        pid_file = root / "sshd.pid"
         config.write_text(f"""Port {port}
 ListenAddress 127.0.0.1
-PidFile {root / 'sshd.pid'}
+PidFile {pid_file}
 HostKey {root / 'host'}
 AuthorizedKeysFile {root / 'client.pub'}
 StrictModes no
@@ -47,8 +49,8 @@ AllowUsers {user}
 DisableForwarding yes
 """)
         if linux:
-            subprocess.run(["sudo", "-n", "install", "-d", "-m", "755", "/run/sshd"], check=True)
-        server = (["sudo", "-n"] if linux else []) + [sshd, "-D", "-e", "-f", str(config)]
+            subprocess.run([*sudo, "install", "-d", "-m", "755", "/run/sshd"], check=True)
+        server = [*sudo, sshd, "-D", "-e", "-f", str(config)]
         ssh = [
             "ssh", "-F", "/dev/null", "-e", "none",
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
@@ -198,7 +200,12 @@ DisableForwarding yes
 
         finally:
             if daemon.poll() is None:
-                daemon.terminate()
+                if sudo and pid_file.is_file():
+                    # Target the listener. The sudo supervisor can ignore TERM.
+                    listener_pid = int(pid_file.read_text())
+                    subprocess.run([*sudo, "kill", "-TERM", str(listener_pid)], check=True)
+                else:
+                    daemon.terminate()
                 daemon.wait(timeout=5)
 
     print("OpenSSH smoke test passed: PTY startup, query execution, Vim modes, clipboard, tabs, focus and exit.")

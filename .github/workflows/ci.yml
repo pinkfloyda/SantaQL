@@ -1,0 +1,39 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit to test
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      RUST_VERSION: '1.101.0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo "+$RUST_VERSION" fmt --all -- --check
+      - name: Run Rust unit and integration tests
+        run: cargo "+$RUST_VERSION" test --locked --all-features
+      - name: Test the compiler without DuckDB or the terminal UI
+        run: cargo "+$RUST_VERSION" test --locked --no-default-features
+      - name: Check the research and earthquake examples
+        run: |
+          python3 examples/openalex/check.py target/debug/santaql
+          python3 examples/earthquakes/check.py target/debug/santaql

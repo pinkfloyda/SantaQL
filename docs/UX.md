@@ -49,9 +49,13 @@ For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`
 - Put Homebrew first for Apple Silicon macOS. Include the macOS archive and curl instructions, Linux x86-64 and ARM64 executables with checksums and wget instructions, and Cargo source installation. Check versioned links against the actual published release when updating installation copy. Mark checkout-only behavior as such.
 - Keep the homepage and reference usable on narrow screens. Let installation commands wrap visibly while keeping the original text copyable.
 
-## Optional Linux releases
+## Releases
 
-The Linux release workflow runs on manual dispatch for a chosen release tag. It builds and checks both Linux architectures and uploads the artifacts to the run. Select **publish** to attach the verified files to an existing GitHub release after both jobs succeed. Keep direct-install links pinned to a release with published binaries.
+Publish one version across crates.io, Homebrew, Apple Silicon macOS, and Linux x86-64 and ARM64. Match the version in `Cargo.toml`, `Cargo.lock`, `Formula/santaql.rb`, `README.md`, and the Pages install and reference links to the release tag. Put the SHA-256 of the macOS archive in the Homebrew formula before tagging.
+
+Push the tag and create the GitHub release. Dispatch **Linux release binaries** for that tag with **publish** enabled. The workflow checks both Linux architectures on Ubuntu 22.04 before attaching the files. Upload the macOS archive and `SHA256SUMS`, and publish the locked Cargo package from the tagged commit.
+
+Verify both Linux executables and checksums, the macOS archive, and the crates.io version. Push the install documentation and formula to `main` once the downloads resolve. After Pages deploys, verify the live install links and check that Homebrew installs the same version.
 
 ## Check a UX change
 

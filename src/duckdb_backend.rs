@@ -23,8 +23,24 @@ SET disabled_optimizers = 'cte_filter_pusher';";
 
 pub struct Database {
     connection: Connection,
-    sources: BTreeMap<String, String>,
+    sources: BTreeMap<String, Source>,
     catalog: Catalog,
+}
+
+struct Source {
+    reader: String,
+    decimal_input: DecimalInput,
+    inline_scan: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecimalInput {
+    /// The reader already returns the declared Decimal type.
+    Declared,
+    /// Preserve the original CSV spelling until representability is checked.
+    Text,
+    /// Check the physical numeric value read from Parquet.
+    Native,
 }
 
 impl Database {
@@ -109,23 +125,37 @@ impl Database {
             .to_str()
             .ok_or_else(|| Error(format!("path must be valid UTF-8: {}", path.display())))?;
         let filename = sql::string(&literal_glob(path_text));
-        let (source, schema) = match format {
+        let (reader, schema, decimal_input, inline_scan) = match format {
             Format::Csv => {
                 let sample_size = sample.map_or(-1, |rows| rows as i64);
-                let source = format!(
-                    "read_csv_auto({filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR'])"
+                let options = format!(
+                    "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR']"
                 );
-                let schema = self
-                    .inspect(&source)
+                let reader = format!("read_csv_auto({options})");
+                let (schema, _) = self
+                    .inspect(&reader)
                     .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-                (source, schema)
+                let overrides = schema
+                    .iter()
+                    .filter(|field| field.ty.kind == Kind::Decimal)
+                    .map(|field| format!("{}: 'VARCHAR'", sql::string(&field.name)))
+                    .collect::<Vec<_>>();
+                let reader = if overrides.is_empty() {
+                    reader
+                } else {
+                    format!(
+                        "read_csv_auto({options}, types = {{{}}})",
+                        overrides.join(", ")
+                    )
+                };
+                (reader, schema, DecimalInput::Text, false)
             }
             Format::Parquet => {
-                let source = format!("read_parquet({filename})");
-                let schema = self
-                    .inspect(&source)
+                let reader = format!("read_parquet({filename})");
+                let (schema, inline_scan) = self
+                    .inspect(&reader)
                     .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-                (source, schema)
+                (reader, schema, DecimalInput::Native, inline_scan)
             }
             Format::Json => {
                 let schema = json_schema::read(&path, sample)?;
@@ -144,26 +174,46 @@ impl Database {
                     "read_json({filename}, columns = {{{}}}, records = true)",
                     columns.join(", ")
                 );
-                (source, schema)
+                (source, schema, DecimalInput::Declared, false)
             }
         };
         validate_schema(&schema)?;
         self.catalog.insert(name.into(), schema);
-        self.sources.insert(name.into(), source);
+        self.sources.insert(
+            name.into(),
+            Source {
+                reader,
+                decimal_input,
+                inline_scan,
+            },
+        );
         Ok(())
     }
 
-    fn inspect(&self, source: &str) -> Result<Schema> {
+    fn inspect(&self, source: &str) -> Result<(Schema, bool)> {
         let mut statement = self
             .connection
             .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
             .map_err(duckdb_error)?;
         let rows = statement.query_arrow([]).map_err(duckdb_error)?;
-        rows.get_schema()
-            .fields()
+        let physical = rows.get_schema();
+        let fields = physical.fields();
+        let schema = fields
             .iter()
             .map(|field| arrow_field(field))
-            .collect()
+            .collect::<Result<_>>()?;
+        // These physical types already match SantaQL's DuckDB representation.
+        let inline_scan = fields.iter().all(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Boolean
+                    | DataType::Int64
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+            )
+        });
+        Ok((schema, inline_scan))
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -176,7 +226,7 @@ impl Database {
 
     pub fn sql(&self, plan: &Plan) -> Result<String> {
         validate_plan(plan, &mut BTreeSet::new())?;
-        sql::lower(plan, &self.sources)
+        sql::lower(plan, &self.sources, &self.catalog)
     }
 
     pub fn sql_script(&self, plan: &Plan) -> Result<String> {

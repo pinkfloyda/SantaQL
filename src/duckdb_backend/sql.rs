@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result, plan::*};
 
+use super::{DecimalInput, Source};
+
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -102,9 +104,14 @@ fn row_scope<'a>(outer: &Scope<'a>, row: Binding, fields: &'a [Field]) -> (Strin
     (alias, scope)
 }
 
-pub(super) fn lower(plan: &Plan, sources: &BTreeMap<String, String>) -> Result<String> {
+pub(super) fn lower(
+    plan: &Plan,
+    sources: &BTreeMap<String, Source>,
+    catalog: &Catalog,
+) -> Result<String> {
     let mut translator = Translator {
         sources,
+        catalog,
         stages: Vec::new(),
         named: BTreeMap::new(),
         next_local: 0,
@@ -121,11 +128,16 @@ pub(super) fn lower(plan: &Plan, sources: &BTreeMap<String, String>) -> Result<S
             translator.relation(plan, &Scope::default())?
         ),
     };
-    Ok(format!("WITH\n{}\n{result}", translator.stages.join(",\n")))
+    if translator.stages.is_empty() {
+        Ok(result)
+    } else {
+        Ok(format!("WITH\n{}\n{result}", translator.stages.join(",\n")))
+    }
 }
 
 struct Translator<'a> {
-    sources: &'a BTreeMap<String, String>,
+    sources: &'a BTreeMap<String, Source>,
+    catalog: &'a Catalog,
     stages: Vec<String>,
     named: BTreeMap<String, String>,
     next_local: u32,
@@ -145,6 +157,16 @@ impl Translator<'_> {
         relation
     }
 
+    fn inline_scan(&self, plan: &Plan) -> bool {
+        let Relation::Scan(name) = &plan.node else {
+            return false;
+        };
+        self.sources
+            .get(name)
+            .is_some_and(|source| source.inline_scan)
+            && self.catalog.get(name) == Some(&plan.schema)
+    }
+
     fn relation(&mut self, plan: &Plan, outer: &Scope<'_>) -> Result<String> {
         let select = match &plan.node {
             Relation::Scan(name) => {
@@ -152,16 +174,31 @@ impl Translator<'_> {
                     .sources
                     .get(name)
                     .ok_or_else(|| Error(format!("source {name:?} is not registered")))?;
+                let inline = self.inline_scan(plan);
                 let fields = plan
                     .schema
                     .iter()
                     .map(|field| {
-                        let name = ident(&field.name);
-                        let value = cast(&format!("q.{name}"), &field.ty);
-                        format!("{value} AS {name}")
+                        let column = ident(&field.name);
+                        let value = format!("q.{column}");
+                        if inline {
+                            value
+                        } else {
+                            let path = format!("{name}.{}", field.name);
+                            let value =
+                                self.scan_value(&value, &field.ty, source.decimal_input, &path);
+                            format!("{value} AS {column}")
+                        }
                     })
                     .collect::<Vec<_>>();
-                format!("SELECT {} FROM {source} AS q", fields.join(", "))
+                let reader = &source.reader;
+                let select = format!("SELECT {} FROM {reader} AS q", fields.join(", "));
+                if inline {
+                    // No conversion can fail here. Keep the scan in the same SQL scope
+                    // as its consumer so DuckDB can prune columns and push down filters.
+                    return Ok(outer.guarded_source(format!("({select})")));
+                }
+                select
             }
             Relation::Named { name, input } => {
                 if let Some(stage) = self.named.get(name) {
@@ -178,9 +215,16 @@ impl Translator<'_> {
             } => {
                 let relation = self.relation(input, outer)?;
                 let (q, scope) = row_scope(outer, *row, &input.schema);
-                let predicate = self.expr(predicate, &scope)?;
+                let condition = self.expr(predicate, &scope)?;
+                if self.inline_scan(input) && simple_scan_filter(predicate, *row, &input.schema) {
+                    // A total predicate directly on a native scan can share its
+                    // consumer's scope. WHERE already discards false and null.
+                    return Ok(format!(
+                        "(SELECT {q}.* FROM {relation} AS {q} WHERE {condition})"
+                    ));
+                }
                 format!(
-                    "SELECT {q}.* FROM {relation} AS {q} WHERE CAST(({predicate}) AS BOOLEAN) IS TRUE"
+                    "SELECT {q}.* FROM {relation} AS {q} WHERE CAST(({condition}) AS BOOLEAN) IS TRUE"
                 )
             }
             Relation::Project { input, row, fields } => {
@@ -278,6 +322,34 @@ impl Translator<'_> {
             Ok(outer.guarded_source(self.materialize(select)))
         } else {
             Ok(format!("({select})"))
+        }
+    }
+
+    fn scan_value(&mut self, value: &str, ty: &Type, input: DecimalInput, path: &str) -> String {
+        if input == DecimalInput::Declared || !has_decimal(ty) {
+            return cast(value, ty);
+        }
+        match &ty.kind {
+            Kind::Decimal => checked_decimal(value, input, path),
+            Kind::List(element) => {
+                let item = self.local();
+                let mapped = self.scan_value(&item, element, input, &format!("{path}[]"));
+                format!("list_transform({value}, lambda {item}: {mapped})")
+            }
+            Kind::Object(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|field| {
+                        let access = format!("struct_extract({value}, {})", string(&field.name));
+                        let path = format!("{path}.{}", field.name);
+                        let item = self.scan_value(&access, &field.ty, input, &path);
+                        format!("{} := {item}", ident(&field.name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("CASE WHEN {value} IS NULL THEN NULL ELSE struct_pack({fields}) END")
+            }
+            _ => unreachable!("only Decimal and collections containing Decimal are checked"),
         }
     }
 
@@ -553,4 +625,68 @@ impl Translator<'_> {
             sql
         }
     }
+}
+
+fn has_decimal(ty: &Type) -> bool {
+    match &ty.kind {
+        Kind::Decimal => true,
+        Kind::List(element) => has_decimal(element),
+        Kind::Object(fields) => fields.iter().any(|field| has_decimal(&field.ty)),
+        _ => false,
+    }
+}
+
+fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
+    let operand = |value: &Expr| {
+        if !matches!(value.ty.kind, Kind::Boolean | Kind::Integer | Kind::String) {
+            return false;
+        }
+        match &value.node {
+            Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
+            Expression::Field(input, name) if matches!(input.node, Expression::Ref(id) if id == row) => {
+                schema
+                    .iter()
+                    .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
+            }
+            _ => false,
+        }
+    };
+    match &expr.node {
+        Expression::Binary(
+            Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,
+            left,
+            right,
+        ) => left.ty.kind == right.ty.kind && operand(left) && operand(right),
+        Expression::Unary(Unary::IsNull | Unary::IsNotNull, value) => operand(value),
+        _ => expr.ty.kind == Kind::Boolean && operand(expr),
+    }
+}
+
+fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
+    // Parsing a floating point value's shortest round-tripping spelling avoids
+    // extra rounding in DuckDB's direct float-to-Decimal conversion.
+    let text = format!("trim(CAST({value} AS VARCHAR))");
+    let decimal = format!("TRY_CAST({text} AS DECIMAL(38,9))");
+    let exact = if input == DecimalInput::Text {
+        // After removing trailing zeros, the exponent must bring the last
+        // significant digit within the nine supported fractional places.
+        let pattern = string(r"^[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$");
+        let whole = format!("regexp_extract({text}, {pattern}, 1)");
+        let fraction = format!("regexp_extract({text}, {pattern}, 2)");
+        let digits = format!("rtrim({whole} || {fraction}, '0')");
+        let exponent = format!("regexp_extract({text}, {pattern}, 3)");
+        let exponent =
+            format!("TRY_CAST(COALESCE(NULLIF({exponent}, ''), '0') AS BIGINT)::HUGEINT");
+        format!(
+            "regexp_full_match({text}, {pattern}) AND ({digits} = '' OR length({digits}) - length({whole}) - {exponent} <= 9)"
+        )
+    } else {
+        format!("TRY(cast_to_type({decimal}, {value})) = {value}")
+    };
+    let message = string(&format!(
+        "{path}: value cannot be represented without loss as Decimal(38,9)"
+    ));
+    format!(
+        "CASE WHEN {value} IS NULL THEN NULL WHEN {decimal} IS NOT NULL AND {exact} THEN {decimal} ELSE error({message}) END"
+    )
 }

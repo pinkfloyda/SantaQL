@@ -1439,6 +1439,142 @@ fn decimal_csv_and_json_widening_preserve_exact_values() {
 }
 
 #[test]
+fn csv_decimal_import_checks_original_precision() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Exact.csv"),
+        "id,reading\nA,1234567890123456.123456789\nB,1000e-12\nC,0.1000000000\n",
+    )
+    .unwrap();
+    for (name, value) in [
+        ("Tiny", "1e-12"),
+        ("Fraction", "1.23456789012"),
+        ("Huge", "1e30"),
+        ("Nan", "NaN"),
+        ("Infinity", "Infinity"),
+    ] {
+        fs::write(
+            temp.0.join(format!("{name}.csv")),
+            format!("id,reading\nA,{value}\n"),
+        )
+        .unwrap();
+    }
+    let database = Database::open_folder(&temp.0).unwrap();
+    let actual = database.run("Exact { id, reading } | order by id").unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"id":"A","reading":1234567890123456.123456789},{"id":"B","reading":0.000000001},{"id":"C","reading":0.100000000}]"#,
+    ).unwrap();
+    assert_eq!(actual, expected);
+    for name in ["Tiny", "Fraction", "Huge", "Nan", "Infinity"] {
+        let error = database.run(&format!("{name} {{ reading }}")).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "{name}.reading: value cannot be represented without loss as Decimal(38,9)"
+            )),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn parquet_decimal_import_checks_nested_floats_and_preserves_nulls() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    for (name, query) in [
+        (
+            "Exact",
+            "SELECT [{'f32': 0.1::FLOAT, 'f64': 1e20::DOUBLE, 'exact': 1.123456789000::DECIMAL(20,12)}, NULL, {'f32':NULL, 'f64':NULL, 'exact':NULL}] AS values, NULL::DOUBLE[] AS absent",
+        ),
+        ("Tiny", "SELECT [{'reading': 1e-12::DOUBLE}] AS values"),
+        (
+            "Fraction",
+            "SELECT [{'reading': 1.23456789012::DOUBLE}] AS values",
+        ),
+        ("Huge", "SELECT [{'reading': 1e30::DOUBLE}] AS values"),
+        ("Nan", "SELECT [{'reading': 'NaN'::DOUBLE}] AS values"),
+        (
+            "Infinity",
+            "SELECT [{'reading': 'Infinity'::DOUBLE}] AS values",
+        ),
+        (
+            "WideDecimal",
+            "SELECT [{'reading': 99.9999999999::DECIMAL(12,10)}] AS values",
+        ),
+    ] {
+        let path = temp.0.join(format!("{name}.parquet"));
+        connection
+            .execute_batch(&format!(
+                "COPY ({query}) TO {} (FORMAT PARQUET)",
+                quote(&path)
+            ))
+            .unwrap();
+    }
+    let database = Database::open_folder(&temp.0).unwrap();
+    let actual = database.run("Exact { values, absent }").unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"values":[{"f32":0.100000000,"f64":100000000000000000000.000000000,"exact":1.123456789},null,{"f32":null,"f64":null,"exact":null}],"absent":null}]"#,
+    ).unwrap();
+    assert_eq!(actual, expected);
+    for name in ["Tiny", "Fraction", "Huge", "Nan", "Infinity", "WideDecimal"] {
+        let error = database.run(&format!("{name} {{ values }}")).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "{name}.values[].reading: value cannot be represented without loss as Decimal(38,9)"
+            )),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn native_parquet_scan_pushes_down_filters_without_skipping_projection_errors() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Data.parquet");
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(&format!(
+        "COPY (SELECT id, md5(id::VARCHAR) AS payload FROM range(0, 10000) AS t(id)) TO {} (FORMAT PARQUET)",
+        quote(&path),
+    )).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    assert_eq!(
+        database
+            .run("Data | filter id >= 9990 | stats { rows: count() }")
+            .unwrap(),
+        [json!({"rows":10})]
+    );
+
+    let plan = database
+        .plan("Data | filter id >= 9990 | stats { rows: count() }")
+        .unwrap();
+    let sql = database.sql(&plan).unwrap();
+    connection
+        .execute_batch("SET disabled_optimizers = 'cte_filter_pusher'")
+        .unwrap();
+    let explain: String = connection
+        .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
+            row.get(1)
+        })
+        .unwrap();
+    assert!(
+        explain.contains("READ_PARQUET")
+            && explain.contains("\"Filters\"")
+            && explain.contains("9990"),
+        "{explain}"
+    );
+    assert!(!explain.contains("payload"), "{explain}");
+
+    let error = database
+        .run("Data { id, ratio: 1 / id } | filter id > 0 { ratio }")
+        .unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+    let result = database
+        .run("Data | filter id == 1 { ratio: 1 / id }")
+        .unwrap();
+    let expected: Vec<Value> = serde_json::from_str(r#"[{"ratio":1.000000000}]"#).unwrap();
+    assert_eq!(result, expected);
+}
+
+#[test]
 fn list_and_object_literals_and_length_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

@@ -51,13 +51,15 @@ For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`
 
 ## Releases
 
-Publish one version across crates.io, Homebrew, Apple Silicon macOS, and Linux x86-64 and ARM64. Match `Cargo.toml`, `Cargo.lock`, and the versioned README and Pages install and reference links to the release tag.
+Publish one version across crates.io, Homebrew, Apple Silicon macOS, and Linux x86-64 and ARM64. Match `Cargo.toml`, `Cargo.lock`, the Homebrew formula, and the versioned README and Pages links to the release tag.
 
-Push the tag and dispatch **SantaQL release** from the default branch. Leave **publish** off to test and build artifacts. Enable **publish** to upload verified files to a GitHub release, publish the locked Cargo package, and update the Homebrew formula on the default branch with the published macOS archive checksum. Set the `CARGO_REGISTRY_TOKEN` Actions secret for crates.io publication. An existing crate is accepted if its packaged commit matches the tag.
+Run release tests on the development Mac. Run `cargo test --locked --all-features`, then run `bash scripts/package-macos.sh VERSION` to build the Apple Silicon archive, check its checksum, and query the samples from the extracted package. The script writes the archive and `SHA256SUMS` to `__release/vVERSION`. Put the archive checksum in the formula before tagging.
 
-The release runs **Rust CI** on the tagged commit and smoke-tests both Linux archives on Ubuntu 22.04 and the macOS archive on Apple Silicon. The Homebrew job pushes one formula commit. If branch rules reject the push, apply the formula update through the repository's normal review process. Once the downloads resolve, publish the install documentation on `main`. After Pages deploys, verify the live links and check that Homebrew installs the same version.
+Push the tag and create a draft GitHub release for it with the macOS archive and `SHA256SUMS` attached. Dispatch **SantaQL release** from the default branch. Leave **publish** off to build the two Linux artifacts. Enable **publish** to verify the staged macOS files against the tagged formula, attach the Linux files, publish the locked Cargo package, and update the Homebrew formula on the default branch. Set the `CARGO_REGISTRY_TOKEN` Actions secret for crates.io publication. An existing crate is accepted if its packaged commit matches the tag.
 
-**Rust CI** also runs on pushes to `main` and pull requests. It checks formatting, runs Rust unit and integration tests with all features, and runs the compiler tests without DuckDB or the terminal UI. It checks the OpenAlex and earthquake examples against the built CLI.
+Once the downloads resolve, publish the install documentation on `main`. After Pages deploys, verify the live links and check that Homebrew installs the same version on the development Mac.
+
+**Rust CI** runs on pushes to `main` and pull requests. It checks formatting, runs Rust unit and integration tests with all features, and runs the compiler tests without DuckDB or the terminal UI. It checks the OpenAlex and earthquake examples against the built CLI.
 
 ## Check a UX change
 

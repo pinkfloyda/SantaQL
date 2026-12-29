@@ -4,12 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
-    inputs:
-      ref:
-        description: Exact commit to test
-        type: string
-        required: true
 
 permissions:
   contents: read
@@ -23,7 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt

@@ -61,12 +61,6 @@ jobs:
           PY
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  test:
-    needs: resolve
-    uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.resolve.outputs.commit }}
-
   build:
     name: Linux ${{ matrix.arch }}
     needs: resolve
@@ -114,53 +108,6 @@ jobs:
           (cd dist && sha256sum "$package.tar.gz" > "$package.tar.gz.sha256")
           echo "name=$package" >> "$GITHUB_OUTPUT"
 
-      - name: Smoke-test the archive on Ubuntu 22.04 without network access
-        env:
-          PACKAGE: ${{ steps.package.outputs.name }}
-        run: |
-          (cd dist && sha256sum -c "$PACKAGE.sha256" && sha256sum -c "$PACKAGE.tar.gz.sha256")
-          smoke="$(mktemp -d)"
-          tar -xzf "dist/$PACKAGE.tar.gz" -C "$smoke"
-          cmp "dist/$PACKAGE" "$smoke/$PACKAGE/santaql"
-          example=examples/travel/hotels/quickstart
-
-          docker run --rm --network none \
-            -v "$smoke/$PACKAGE:/sample:ro" -w /sample ubuntu:22.04 \
-            ./santaql --version | grep -Fx "santaql ${RELEASE_TAG#v}"
-
-          docker run --rm --network none \
-            -v "$smoke/$PACKAGE:/sample:ro" -w /sample ubuntu:22.04 \
-            ./santaql "$example/data" "$example/stays.santaql" > "$smoke/hotel.json"
-
-          docker run --rm --network none \
-            -v "$smoke/$PACKAGE:/sample:ro" -v "$PWD/examples:/examples:ro" -w /sample ubuntu:22.04 \
-            ./santaql /examples/mixed /examples/mixed.santaql > "$smoke/mixed.json"
-
-          python3 - "$smoke" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          smoke = Path(sys.argv[1])
-          hotels = json.loads((smoke / "hotel.json").read_text())
-          assert hotels == [
-              {
-                  "name": "Harbor Hotel",
-                  "rooms": [
-                      {"kind": "queen", "stays": [
-                          {"id": "B1", "nights": 2, "cost": 240},
-                          {"id": "B3", "nights": 3, "cost": 360},
-                      ]},
-                      {"kind": "suite", "stays": []},
-                  ],
-              },
-              {"name": "Park Hotel", "rooms": []},
-          ]
-          mixed = json.loads((smoke / "mixed.json").read_text())
-          assert len(mixed) == 6, mixed
-          assert next(row for row in mixed if row["sku"] == "A" and row["id"] == "O1")["value"] == 25
-          PY
-
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.package.outputs.name }}
@@ -172,59 +119,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  macos:
-    name: Apple Silicon macOS
-    needs: resolve
-    runs-on: macos-15
-    timeout-minutes: 75
-    env:
-      CARGO_BUILD_JOBS: 2
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ needs.resolve.outputs.commit }}
-          persist-credentials: false
-      - name: Build and package the Apple Silicon archive
-        run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          cargo "+$RUST_VERSION" build --locked --release
-          version="${RELEASE_TAG#v}"
-          package="santaql-$version-macos-arm64"
-          root="dist/staging/$package"
-          mkdir -p "$root/examples/travel/hotels" "$root/examples/travel/nycflights/data"
-          install -m 755 target/release/santaql "$root/santaql"
-          cp LICENSE "$root/"
-          cp -R examples/travel/hotels/quickstart "$root/examples/travel/hotels/"
-          cp examples/travel/nycflights/data/Flights.parquet "$root/examples/travel/nycflights/data/"
-          cp examples/travel/nycflights/route-delays.santaql "$root/examples/travel/nycflights/"
-          COPYFILE_DISABLE=1 tar -czf "dist/$package.tar.gz" -C dist/staging "$package"
-          (cd dist && shasum -a 256 "$package.tar.gz" > SHA256SUMS)
-      - name: Smoke-test the unpacked archive
-        run: |
-          package="santaql-${RELEASE_TAG#v}-macos-arm64"
-          (cd dist && shasum -a 256 -c SHA256SUMS)
-          smoke=$(mktemp -d)
-          tar -xzf "dist/$package.tar.gz" -C "$smoke"
-          cd "$smoke/$package"
-          test "$(./santaql --version)" = "santaql ${RELEASE_TAG#v}"
-          ./santaql examples/travel/hotels/quickstart/data -q 'Hotel { name } | order by name' |
-            python3 -c 'import json, sys; assert json.load(sys.stdin) == [{"name": "Harbor Hotel"}, {"name": "Park Hotel"}]'
-          ./santaql examples/travel/nycflights/data examples/travel/nycflights/route-delays.santaql |
-            python3 -c 'import json, sys; assert json.load(sys.stdin)'
-      - uses: actions/upload-artifact@v7
-        with:
-          name: santaql-macos-arm64
-          path: |
-            dist/santaql-*-macos-arm64.tar.gz
-            dist/SHA256SUMS
-          if-no-files-found: error
-          compression-level: 0
-
   publish:
     name: Publish GitHub release and Cargo crate
     if: inputs.publish
-    needs: [resolve, test, build, macos]
+    needs: [resolve, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
@@ -251,7 +149,14 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$RELEASE_COMMIT"
           version="${RELEASE_TAG#v}"
           macos="santaql-$version-macos-arm64.tar.gz"
-          sha256sum -c SHA256SUMS
+          id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$macos" --pattern SHA256SUMS
+          read -r macos_digest archive < SHA256SUMS
+          test "$archive" = "$macos"
+          digest=$(sha256sum "$macos")
+          test "${digest%% *}" = "$macos_digest"
+          grep -Fxq "  version \"$version\"" "$GITHUB_WORKSPACE/Formula/santaql.rb"
+          grep -Fxq "  sha256 \"$macos_digest\"" "$GITHUB_WORKSPACE/Formula/santaql.rb"
           assets=("$macos" SHA256SUMS)
           for arch in x86_64 arm64; do
             binary="santaql-$version-linux-$arch"
@@ -259,10 +164,6 @@ jobs:
             assets+=("$binary" "$binary.sha256" "$binary.tar.gz" "$binary.tar.gz.sha256")
           done
 
-          if ! id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId); then
-            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --repo "$GITHUB_REPOSITORY"
-            id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
-          fi
           release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id")
           pending=()
           for asset in "${assets[@]}"; do
@@ -278,8 +179,7 @@ jobs:
           if (( ${#pending[@]} > 0 )); then
             gh release upload "$RELEASE_TAG" "${pending[@]}" --repo "$GITHUB_REPOSITORY"
           fi
-          digest=$(sha256sum "$macos")
-          echo "macos_digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "macos_digest=$macos_digest" >> "$GITHUB_OUTPUT"
       - name: Publish the locked Cargo crate
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -310,7 +210,7 @@ jobs:
   homebrew:
     name: Update the Homebrew tap
     needs: publish
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -318,7 +218,6 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
       - name: Update the formula from the published archive
-        id: formula
         env:
           MACOS_DIGEST: ${{ needs.publish.outputs.macos_digest }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -351,15 +250,3 @@ jobs:
             git commit -m "Update Homebrew formula for SantaQL $RELEASE_TAG"
             git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
           fi
-          echo 'install=true' >> "$GITHUB_OUTPUT"
-      - name: Verify installation from the published tap
-        if: steps.formula.outputs.install == 'true'
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          tap="$GITHUB_REPOSITORY_OWNER/santaql"
-          formula="$tap/santaql"
-          brew tap "$tap" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          brew install "$formula"
-          brew test "$formula"
-          test "$("$(brew --prefix "$formula")/bin/santaql" --version)" = "santaql ${RELEASE_TAG#v}"

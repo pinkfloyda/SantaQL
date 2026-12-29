@@ -1,4 +1,5 @@
-name: Linux release binaries
+name: SantaQL release
+run-name: SantaQL ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
@@ -6,22 +7,69 @@ on:
       tag:
         description: Release tag to build
         required: true
-        default: v0.0.4
       publish:
-        description: Attach the verified binaries to the existing GitHub release
+        description: Publish binaries, Cargo, and Homebrew
         type: boolean
         default: false
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
-  group: linux-release-${{ inputs.tag }}
+  group: santaql-release-${{ inputs.tag }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  RUST_VERSION: '1.101.0'
+
 jobs:
+  resolve:
+    name: Resolve the release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - name: Require the default branch for publishing
+        if: inputs.publish && github.ref_name != github.event.repository.default_branch
+        run: |
+          echo 'Dispatch a publishing run from the default branch.' >&2
+          exit 1
+      - name: Validate the tag name
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the Cargo version and record the commit
+        id: tag
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          version = os.environ['RELEASE_TAG'][1:]
+          manifest = tomllib.loads(Path('Cargo.toml').read_text())
+          packages = tomllib.loads(Path('Cargo.lock').read_text())['package']
+          assert manifest['package']['version'] == version, 'Cargo.toml version differs from the tag'
+          assert any(p['name'] == 'santaql' and p['version'] == version for p in packages), 'Cargo.lock version differs from the tag'
+          PY
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: resolve
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.resolve.outputs.commit }}
+
   build:
     name: Linux ${{ matrix.arch }}
+    needs: resolve
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 55
     strategy:
@@ -32,18 +80,10 @@ jobs:
             arch: x86_64
           - runner: ubuntu-22.04-arm
             arch: arm64
-    env:
-      RELEASE_TAG: ${{ inputs.tag }}
-      RUST_VERSION: '1.101.0'
     steps:
-      - name: Check the release tag
-        run: |
-          [[ "$RELEASE_TAG" == v* && "$RELEASE_TAG" != */* ]]
-          git check-ref-format "refs/tags/$RELEASE_TAG"
-
       - uses: actions/checkout@v6
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.resolve.outputs.commit }}
           persist-credentials: false
 
       - name: Build from the release tag
@@ -132,42 +172,194 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  macos:
+    name: Apple Silicon macOS
+    needs: resolve
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - name: Build and package the Apple Silicon archive
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo "+$RUST_VERSION" build --locked --release
+          version="${RELEASE_TAG#v}"
+          package="santaql-$version-macos-arm64"
+          root="dist/staging/$package"
+          mkdir -p "$root/examples/travel/hotels" "$root/examples/travel/nycflights/data"
+          install -m 755 target/release/santaql "$root/santaql"
+          cp LICENSE "$root/"
+          cp -R examples/travel/hotels/quickstart "$root/examples/travel/hotels/"
+          cp examples/travel/nycflights/data/Flights.parquet "$root/examples/travel/nycflights/data/"
+          cp examples/travel/nycflights/route-delays.santaql "$root/examples/travel/nycflights/"
+          COPYFILE_DISABLE=1 tar -czf "dist/$package.tar.gz" -C dist/staging "$package"
+          (cd dist && shasum -a 256 "$package.tar.gz" > SHA256SUMS)
+      - name: Smoke-test the unpacked archive
+        run: |
+          package="santaql-${RELEASE_TAG#v}-macos-arm64"
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          smoke=$(mktemp -d)
+          tar -xzf "dist/$package.tar.gz" -C "$smoke"
+          cd "$smoke/$package"
+          test "$(./santaql --version)" = "santaql ${RELEASE_TAG#v}"
+          ./santaql examples/travel/hotels/quickstart/data -q 'Hotel { name } | order by name' |
+            python3 -c 'import json, sys; assert json.load(sys.stdin) == [{"name": "Harbor Hotel"}, {"name": "Park Hotel"}]'
+          ./santaql examples/travel/nycflights/data examples/travel/nycflights/route-delays.santaql |
+            python3 -c 'import json, sys; assert json.load(sys.stdin)'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: santaql-macos-arm64
+          path: |
+            dist/santaql-*-macos-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
+    name: Publish GitHub release and Cargo crate
     if: inputs.publish
-    needs: build
+    needs: [resolve, test, build, macos]
     runs-on: ubuntu-24.04
+    timeout-minutes: 55
     permissions:
       contents: write
+    outputs:
+      macos_digest: ${{ steps.assets.outputs.macos_digest }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: santaql-*-linux-*
-          path: dist
+          pattern: santaql-*
+          path: ${{ runner.temp }}/santaql-release
           merge-multiple: true
-      - name: Publish verified Linux assets
+      - name: Verify and upload the release assets
+        id: assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        working-directory: dist
-        shell: bash
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        working-directory: ${{ runner.temp }}/santaql-release
         run: |
-          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)" = "$RELEASE_COMMIT"
           version="${RELEASE_TAG#v}"
-          pending=()
+          macos="santaql-$version-macos-arm64.tar.gz"
+          sha256sum -c SHA256SUMS
+          assets=("$macos" SHA256SUMS)
           for arch in x86_64 arm64; do
             binary="santaql-$version-linux-$arch"
             sha256sum -c "$binary.sha256" "$binary.tar.gz.sha256"
-            for asset in "$binary" "$binary.sha256" "$binary.tar.gz" "$binary.tar.gz.sha256"; do
-              digest=$(sha256sum "$asset")
-              published=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")
-              if [[ -z "$published" ]]; then
-                pending+=("$asset")
-              elif [[ "$published" != "sha256:${digest%% *}" ]]; then
-                echo "The release already contains a different $asset" >&2
-                exit 1
-              fi
-            done
+            assets+=("$binary" "$binary.sha256" "$binary.tar.gz" "$binary.tar.gz.sha256")
+          done
+
+          if ! id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId); then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --repo "$GITHUB_REPOSITORY"
+            id=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          fi
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id")
+          pending=()
+          for asset in "${assets[@]}"; do
+            digest=$(sha256sum "$asset")
+            published=$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // "unknown"' <<< "$release")
+            if [[ -z "$published" ]]; then
+              pending+=("$asset")
+            elif [[ "$published" != "sha256:${digest%% *}" ]]; then
+              echo "The release already contains a different $asset" >&2
+              exit 1
+            fi
           done
           if (( ${#pending[@]} > 0 )); then
             gh release upload "$RELEASE_TAG" "${pending[@]}" --repo "$GITHUB_REPOSITORY"
           fi
+          digest=$(sha256sum "$macos")
+          echo "macos_digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Publish the locked Cargo crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          index=$(curl --fail --silent --show-error --retry 3 https://index.crates.io/sa/nt/santaql)
+          if jq -s -e --arg version "$version" 'any(.[]; .vers == $version)' <<< "$index" >/dev/null; then
+            jq -s -e --arg version "$version" 'any(.[]; .vers == $version and .yanked == false)' <<< "$index" >/dev/null
+            archive="$RUNNER_TEMP/santaql-$version.crate"
+            curl --fail --silent --show-error --retry 3 --output "$archive" \
+              "https://static.crates.io/crates/santaql/santaql-$version.crate"
+            commit=$(tar -xOzf "$archive" "santaql-$version/.cargo_vcs_info.json" | jq -r '.git.sha1')
+            test "$commit" = "$RELEASE_COMMIT"
+            echo "santaql $version is already published from this commit."
+          else
+            rustup toolchain install "$RUST_VERSION" --profile minimal
+            cargo "+$RUST_VERSION" publish --locked
+          fi
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$RELEASE_TAG" --verify-tag --draft=false
+          fi
+
+  homebrew:
+    name: Update the Homebrew tap
+    needs: publish
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Update the formula from the published archive
+        id: formula
+        env:
+          MACOS_DIGEST: ${{ needs.publish.outputs.macos_digest }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          ruby <<'RUBY'
+          path = 'Formula/santaql.rb'
+          formula = File.read(path)
+          tag = ENV.fetch('RELEASE_TAG')
+          version = tag.delete_prefix('v')
+          digest = ENV.fetch('MACOS_DIGEST')
+          abort 'Invalid macOS archive SHA-256' unless digest.match?(/\A[0-9a-f]{64}\z/)
+          current = formula[/^  version "([^"]+)"$/, 1] or abort 'Missing formula version'
+          if Gem::Version.new(current) <= Gem::Version.new(version)
+            url = "https://github.com/#{ENV.fetch('GITHUB_REPOSITORY')}/releases/download/#{tag}/santaql-#{version}-macos-arm64.tar.gz"
+            formula.sub!(/^  url ".*"$/, %(  url "#{url}")) or abort 'Missing formula URL'
+            formula.sub!(/^  version ".*"$/, %(  version "#{version}"))
+            formula.sub!(/^  sha256 ".*"$/, %(  sha256 "#{digest}")) or abort 'Missing formula SHA-256'
+            File.write(path, formula)
+          end
+          RUBY
+          ruby -c Formula/santaql.rb
+          if ! grep -Fxq "  version \"${RELEASE_TAG#v}\"" Formula/santaql.rb; then
+            echo 'Homebrew already advertises a newer version.'
+            exit 0
+          fi
+          if ! git diff --quiet -- Formula/santaql.rb; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Formula/santaql.rb
+            git commit -m "Update Homebrew formula for SantaQL $RELEASE_TAG"
+            git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+          fi
+          echo 'install=true' >> "$GITHUB_OUTPUT"
+      - name: Verify installation from the published tap
+        if: steps.formula.outputs.install == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          tap="$GITHUB_REPOSITORY_OWNER/santaql"
+          formula="$tap/santaql"
+          brew tap "$tap" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          brew install "$formula"
+          brew test "$formula"
+          test "$("$(brew --prefix "$formula")/bin/santaql" --version)" = "santaql ${RELEASE_TAG#v}"

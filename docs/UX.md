@@ -51,11 +51,13 @@ For terminal input checks, Ctrl+P and Ctrl+N usually arrive as `0x10` and `0x0e`
 
 ## Releases
 
-Publish one version across crates.io, Homebrew, Apple Silicon macOS, and Linux x86-64 and ARM64. Match the version in `Cargo.toml`, `Cargo.lock`, `Formula/santaql.rb`, `README.md`, and the Pages install and reference links to the release tag. Put the SHA-256 of the macOS archive in the Homebrew formula before tagging.
+Publish one version across crates.io, Homebrew, Apple Silicon macOS, and Linux x86-64 and ARM64. Match `Cargo.toml`, `Cargo.lock`, and the versioned README and Pages install and reference links to the release tag.
 
-Push the tag and create the GitHub release. Dispatch **Linux release binaries** for that tag with **publish** enabled. The workflow checks both Linux architectures on Ubuntu 22.04 before attaching the files. Upload the macOS archive and `SHA256SUMS`, and publish the locked Cargo package from the tagged commit.
+Push the tag and dispatch **SantaQL release** from the default branch. Leave **publish** off to test and build artifacts. Enable **publish** to upload verified files to a GitHub release, publish the locked Cargo package, and update the Homebrew formula on the default branch with the published macOS archive checksum. Set the `CARGO_REGISTRY_TOKEN` Actions secret for crates.io publication. An existing crate is accepted if its packaged commit matches the tag.
 
-Verify both Linux executables and checksums, the macOS archive, and the crates.io version. Push the install documentation and formula to `main` once the downloads resolve. After Pages deploys, verify the live install links and check that Homebrew installs the same version.
+The release runs **Rust CI** on the tagged commit and smoke-tests both Linux archives on Ubuntu 22.04 and the macOS archive on Apple Silicon. The Homebrew job pushes one formula commit. If branch rules reject the push, apply the formula update through the repository's normal review process. Once the downloads resolve, publish the install documentation on `main`. After Pages deploys, verify the live links and check that Homebrew installs the same version.
+
+**Rust CI** also runs on pushes to `main` and pull requests. It checks formatting, runs Rust unit and integration tests with all features, and runs the compiler tests without DuckDB or the terminal UI. It checks the OpenAlex and earthquake examples against the built CLI.
 
 ## Check a UX change
 

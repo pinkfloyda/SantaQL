@@ -39,6 +39,9 @@ COPYFILE_DISABLE=1 tar -czf "$stage/$package.tar.gz" -C "$stage" "$package"
     python3 -c 'import json, sys; assert json.load(sys.stdin)'
 )
 
+python3 scripts/smoke-ssh.py "$stage/smoke/$package/santaql" \
+  "$stage/smoke/$package/examples/travel/hotels/quickstart/data"
+
 mkdir -p "$output"
 install -m 644 "$stage/$package.tar.gz" "$stage/SHA256SUMS" "$output/"
 printf 'Verified macOS archive and SHA256SUMS written to %s\n' "$output"

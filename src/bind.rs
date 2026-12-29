@@ -98,10 +98,10 @@ fn checked_fields(names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<()
 
 fn check_group_key(key: &NamedExpr) -> Result<()> {
     let hint = match key.expr.ty.kind {
-        Kind::Integer | Kind::Decimal | Kind::String | Kind::Boolean => return Ok(()),
         Kind::Object(_) => "Select a scalar field of the Object",
         Kind::List(_) => "Use expand before grouping by a List element",
         Kind::Null => "Use a field or expression with a known scalar type",
+        _ => return Ok(()),
     };
     error(format!(
         "grouping key {:?} must be scalar. {hint}",
@@ -442,12 +442,32 @@ impl Binder<'_> {
     }
 
     fn call(&mut self, name: &str, args: Vec<Value>, scope: &Scope) -> Result<Expr> {
-        if !matches!(name, "flatten" | "length") {
+        let conversion = match name {
+            "float" => Some(Kind::Float),
+            "decimal" => Some(Kind::Decimal),
+            "date" => Some(Kind::Date),
+            "timestamp" => Some(Kind::Timestamp(TimestampPrecision::Microseconds)),
+            "timestamp_ns" => Some(Kind::Timestamp(TimestampPrecision::Nanoseconds)),
+            "timestamp_tz" => Some(Kind::TimestampTz),
+            _ => None,
+        };
+        if conversion.is_none() && !matches!(name, "flatten" | "length") {
             return error(format!("unknown value function {name:?}"));
         }
         let [arg] =
             <[_; 1]>::try_from(args).map_err(|_| Error(format!("{name} requires one argument")))?;
         let arg = self.value(arg, scope)?;
+        if let Some(kind) = conversion {
+            if !matches!(arg.ty.kind, Kind::String | Kind::Null)
+                && !(matches!(kind, Kind::Decimal | Kind::Float) && arg.ty.numeric())
+            {
+                return error(format!("{name} does not accept {}", arg.ty));
+            }
+            return Ok(Expr::new(
+                Type::new(kind, arg.ty.nullable),
+                Expression::Convert(Box::new(arg)),
+            ));
+        }
         match (name, &arg.ty.kind) {
             ("flatten", Kind::List(inner)) => {
                 let Kind::List(element) = &inner.kind else {
@@ -506,11 +526,14 @@ impl Binder<'_> {
                     (Aggregate::Count, _) => Type::new(Kind::Integer, false),
                     (Aggregate::Sum, Some(arg)) if arg.ty.numeric() => arg.ty.clone().optional(),
                     (Aggregate::Avg, Some(arg)) if arg.ty.numeric() => {
-                        Type::new(Kind::Decimal, true)
+                        let kind = if arg.ty.kind == Kind::Float {
+                            Kind::Float
+                        } else {
+                            Kind::Decimal
+                        };
+                        Type::new(kind, true)
                     }
-                    (Aggregate::Min | Aggregate::Max, Some(arg))
-                        if matches!(arg.ty.kind, Kind::Integer | Kind::Decimal | Kind::String) =>
-                    {
+                    (Aggregate::Min | Aggregate::Max, Some(arg)) if arg.ty.ordered_scalar() => {
                         arg.ty.clone().optional()
                     }
                     (Aggregate::Collect, Some(arg)) => Type::list(arg.ty.clone(), false),
@@ -532,6 +555,12 @@ fn common_type(left: &Type, right: &Type) -> Result<Type> {
     let kind = match (&left.kind, &right.kind) {
         (Kind::Null, kind) | (kind, Kind::Null) => kind.clone(),
         (Kind::Integer, Kind::Decimal) | (Kind::Decimal, Kind::Integer) => Kind::Decimal,
+        (Kind::Integer | Kind::Decimal, Kind::Float)
+        | (Kind::Float, Kind::Integer | Kind::Decimal) => Kind::Float,
+        (Kind::Timestamp(a), Kind::Timestamp(b)) => Kind::Timestamp(*a.max(b)),
+        (Kind::Date, Kind::Timestamp(unit)) | (Kind::Timestamp(unit), Kind::Date) => {
+            Kind::Timestamp(*unit)
+        }
         (Kind::List(left), Kind::List(right)) => Kind::List(Box::new(common_type(left, right)?)),
         (Kind::Object(left), Kind::Object(right))
             if left.len() == right.len()
@@ -596,10 +625,9 @@ fn binary(operator: Binary, left: Expr, right: Expr) -> Result<Expr> {
         }
         Eq | Ne | Lt | Le | Gt | Ge => {
             let compatible = common()?;
-            if !(matches!(
-                compatible.kind,
-                Kind::Null | Kind::String | Kind::Integer | Kind::Decimal
-            ) || compatible.kind == Kind::Boolean && matches!(operator, Eq | Ne))
+            if !(compatible.ordered_scalar()
+                || compatible.kind == Kind::Null
+                || compatible.kind == Kind::Boolean && matches!(operator, Eq | Ne))
             {
                 return error(format!("cannot compare values of type {compatible}"));
             }
@@ -611,10 +639,13 @@ fn binary(operator: Binary, left: Expr, right: Expr) -> Result<Expr> {
             if !common.numeric() && common.kind != Kind::Null {
                 return error(format!("arithmetic requires numbers, found {common}"));
             }
-            if matches!(operator, Quotient | Remainder) && common.kind == Kind::Decimal {
+            if matches!(operator, Quotient | Remainder)
+                && matches!(common.kind, Kind::Decimal | Kind::Float)
+            {
                 return error("integer quotient and remainder require Integer operands");
             }
             let kind = match (operator, common.kind) {
+                (Div, Kind::Float) => Kind::Float,
                 (Div, _) => Kind::Decimal,
                 (_, Kind::Null) => Kind::Integer,
                 (_, kind) => kind,

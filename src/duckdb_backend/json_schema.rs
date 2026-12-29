@@ -9,10 +9,10 @@ use std::{
 use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::io_error;
+use super::{decimal_text_fits, io_error};
 use crate::{
     Error, Result, error,
-    plan::{Field, Kind, Schema, Type},
+    plan::{Field, Kind, Schema, TimestampPrecision, Type},
 };
 
 pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
@@ -134,7 +134,12 @@ fn declared(value: Value) -> Result<Type> {
             "Boolean" => Kind::Boolean,
             "Integer" => Kind::Integer,
             "Decimal" => Kind::Decimal,
+            "Float" => Kind::Float,
             "String" => Kind::String,
+            "Date" => Kind::Date,
+            "Timestamp" => Kind::Timestamp(TimestampPrecision::Microseconds),
+            "Timestamp(ns)" => Kind::Timestamp(TimestampPrecision::Nanoseconds),
+            "TimestampTZ" => Kind::TimestampTz,
             _ => return error(format!("unknown JSON schema type {name:?}")),
         },
         Value::Object(values) => {
@@ -162,7 +167,11 @@ fn inferred(value: Value) -> Result<Type> {
         Value::Number(number) => {
             let text = number.to_string();
             if text.contains(['.', 'e', 'E']) {
-                Kind::Decimal
+                if decimal_text_fits(&text) {
+                    Kind::Decimal
+                } else {
+                    Kind::Float
+                }
             } else {
                 text.parse::<i64>().map_err(|_| {
                     Error(format!(
@@ -194,6 +203,8 @@ fn merge(left: Type, right: Type) -> Result<Type> {
     let kind = match (left.kind, right.kind) {
         (Kind::Null, kind) | (kind, Kind::Null) => kind,
         (Kind::Integer, Kind::Decimal) | (Kind::Decimal, Kind::Integer) => Kind::Decimal,
+        (Kind::Integer | Kind::Decimal, Kind::Float)
+        | (Kind::Float, Kind::Integer | Kind::Decimal) => Kind::Float,
         (Kind::List(left), Kind::List(right)) => Kind::List(Box::new(merge(*left, *right)?)),
         (Kind::Object(left), Kind::Object(right)) => {
             let mut fields: BTreeMap<_, _> = left

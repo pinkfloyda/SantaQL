@@ -9,12 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use duckdb::{Connection, arrow::datatypes::DataType};
+use duckdb::{
+    Connection,
+    arrow::datatypes::{DataType, TimeUnit},
+};
 use serde_json::Value;
 
 use crate::{
     Error, Result, compile, error,
-    plan::{Catalog, Field, Kind, Plan, Schema, Type},
+    plan::{Catalog, Field, Kind, Plan, Schema, TimestampPrecision, Type},
 };
 
 const SESSION_SETTINGS: &str = "SET autoinstall_known_extensions = false;\n\
@@ -133,7 +136,7 @@ impl Database {
                 );
                 let reader = format!("read_csv_auto({options})");
                 let (schema, _) = self
-                    .inspect(&reader)
+                    .inspect(&reader, DecimalInput::Text)
                     .map_err(|error| Error(format!("{}: {error}", path.display())))?;
                 let overrides = schema
                     .iter()
@@ -153,7 +156,7 @@ impl Database {
             Format::Parquet => {
                 let reader = format!("read_parquet({filename})");
                 let (schema, inline_scan) = self
-                    .inspect(&reader)
+                    .inspect(&reader, DecimalInput::Native)
                     .map_err(|error| Error(format!("{}: {error}", path.display())))?;
                 (reader, schema, DecimalInput::Native, inline_scan)
             }
@@ -190,7 +193,7 @@ impl Database {
         Ok(())
     }
 
-    fn inspect(&self, source: &str) -> Result<(Schema, bool)> {
+    fn inspect(&self, source: &str, input: DecimalInput) -> Result<(Schema, bool)> {
         let mut statement = self
             .connection
             .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
@@ -200,19 +203,11 @@ impl Database {
         let fields = physical.fields();
         let schema = fields
             .iter()
-            .map(|field| arrow_field(field))
+            .map(|field| arrow_field(field, input))
             .collect::<Result<_>>()?;
-        // These physical types already match SantaQL's DuckDB representation.
-        let inline_scan = fields.iter().all(|field| {
-            matches!(
-                field.data_type(),
-                DataType::Boolean
-                    | DataType::Int64
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-            )
-        });
+        let inline_scan = fields
+            .iter()
+            .all(|field| total_parquet_cast(field.data_type()));
         Ok((schema, inline_scan))
     }
 
@@ -235,7 +230,7 @@ impl Database {
 
     pub fn execute(&self, plan: &Plan) -> Result<Vec<Value>> {
         let query = self.sql(plan)?;
-        let object = sql::row_struct("santa_result", &plan.schema);
+        let object = sql::json_row("santa_result", &plan.schema);
         let query = format!("SELECT to_json({object})::VARCHAR FROM ({query}) AS santa_result");
         let mut statement = self.connection.prepare(&query).map_err(duckdb_error)?;
         let mut rows = statement.query([]).map_err(duckdb_error)?;
@@ -282,6 +277,23 @@ fn duckdb_error(error: duckdb::Error) -> Error {
     Error(format!("DuckDB: {error}"))
 }
 
+// Check a parsed decimal spelling without first rounding it through binary Float.
+fn decimal_text_fits(text: &str) -> bool {
+    let text = text.trim_start_matches('-');
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let digits = mantissa.replace('.', "");
+    let first = digits.len() - digits.trim_start_matches('0').len();
+    let last = digits.trim_end_matches('0').len();
+    if last == 0 {
+        return true;
+    }
+    let Ok(exponent) = exponent.parse::<i64>() else {
+        return false;
+    };
+    let point = mantissa.find('.').unwrap_or(mantissa.len()) as i128 + i128::from(exponent);
+    point - first as i128 <= 29 && last as i128 - point <= 9
+}
+
 fn literal_glob(path: &str) -> String {
     let mut output = String::new();
     for ch in path.chars() {
@@ -295,38 +307,82 @@ fn literal_glob(path: &str) -> String {
     output
 }
 
-fn arrow_field(field: &duckdb::arrow::datatypes::Field) -> Result<Field> {
+fn arrow_field(field: &duckdb::arrow::datatypes::Field, input: DecimalInput) -> Result<Field> {
     Ok(Field::new(
         field.name(),
-        arrow_type(field.data_type())
+        arrow_type(field.data_type(), input)
             .map_err(|error| Error(format!("field {:?}: {error}", field.name())))?,
     ))
 }
 
-fn arrow_type(ty: &DataType) -> Result<Type> {
+fn arrow_type(ty: &DataType, input: DecimalInput) -> Result<Type> {
     use DataType::*;
     let kind = match ty {
         Null => Kind::Null,
         Boolean => Kind::Boolean,
         Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Kind::Integer,
-        Float16 | Float32 | Float64 | Decimal128(..) | Decimal256(..) => Kind::Decimal,
+        Float16 | Float32 | Float64 if input == DecimalInput::Text => Kind::Decimal,
+        Float16 | Float32 | Float64 => Kind::Float,
+        Decimal128(..) | Decimal256(..) => Kind::Decimal,
         Utf8 | LargeUtf8 | Utf8View => Kind::String,
+        Date32 | Date64 => Kind::Date,
+        Timestamp(_, Some(_)) => Kind::TimestampTz,
+        Timestamp(unit, None) => Kind::Timestamp(match unit {
+            TimeUnit::Second => TimestampPrecision::Seconds,
+            TimeUnit::Millisecond => TimestampPrecision::Milliseconds,
+            TimeUnit::Microsecond => TimestampPrecision::Microseconds,
+            TimeUnit::Nanosecond => TimestampPrecision::Nanoseconds,
+        }),
         List(item)
         | ListView(item)
         | LargeList(item)
         | LargeListView(item)
         | FixedSizeList(item, _) => {
-            return Ok(Type::list(arrow_type(item.data_type())?, true));
+            return Ok(Type::list(arrow_type(item.data_type(), input)?, true));
         }
         Struct(fields) => Kind::Object(
             fields
                 .iter()
-                .map(|field| arrow_field(field))
+                .map(|field| arrow_field(field, input))
                 .collect::<Result<_>>()?,
         ),
         _ => return error(format!("unsupported file data type {ty}")),
     };
     Ok(Type::new(kind, true))
+}
+
+fn total_parquet_cast(ty: &DataType) -> bool {
+    use DataType::*;
+    match ty {
+        Null
+        | Boolean
+        | Int8
+        | Int16
+        | Int32
+        | Int64
+        | UInt8
+        | UInt16
+        | UInt32
+        | Float16
+        | Float32
+        | Float64
+        | Utf8
+        | Utf8View
+        | LargeUtf8
+        | Date32
+        | Timestamp(_, None)
+        | Timestamp(TimeUnit::Microsecond, Some(_)) => true,
+        List(item) | ListView(item) | LargeList(item) | LargeListView(item) => {
+            total_parquet_cast(item.data_type())
+        }
+        Struct(fields) => {
+            !fields.is_empty()
+                && fields
+                    .iter()
+                    .all(|field| total_parquet_cast(field.data_type()))
+        }
+        _ => false,
+    }
 }
 
 fn validate_schema(schema: &[Field]) -> Result<()> {

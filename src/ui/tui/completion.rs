@@ -491,9 +491,14 @@ fn statistics(fields: &[Field], aliases: &BTreeMap<String, Type>) -> Vec<Suggest
     for (path, ty) in fields.chain(alias_fields) {
         if ty.numeric() {
             options.push(suggestion(format!("sum({path})"), format!("{ty:#}")));
-            options.push(suggestion(format!("avg({path})"), "Decimal"));
+            let average = if ty.kind == Kind::Float {
+                "Float"
+            } else {
+                "Decimal"
+            };
+            options.push(suggestion(format!("avg({path})"), average));
         }
-        if matches!(ty.kind, Kind::Integer | Kind::Decimal | Kind::String) {
+        if ty.ordered_scalar() {
             for function in ["min", "max"] {
                 options.push(suggestion(format!("{function}({path})"), format!("{ty:#}")));
             }

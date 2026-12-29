@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result, plan::*};
 
-use super::{DecimalInput, Source};
+use super::{DecimalInput, Source, decimal_text_fits};
 
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -18,6 +18,16 @@ pub(super) fn data_type(ty: &Type) -> String {
         Kind::Boolean => "BOOLEAN".into(),
         Kind::Integer => "BIGINT".into(),
         Kind::Decimal => "DECIMAL(38,9)".into(),
+        Kind::Float => "DOUBLE".into(),
+        Kind::Date => "DATE".into(),
+        Kind::Timestamp(unit) => match unit {
+            TimestampPrecision::Seconds => "TIMESTAMP_S",
+            TimestampPrecision::Milliseconds => "TIMESTAMP_MS",
+            TimestampPrecision::Microseconds => "TIMESTAMP",
+            TimestampPrecision::Nanoseconds => "TIMESTAMP_NS",
+        }
+        .into(),
+        Kind::TimestampTz => "TIMESTAMPTZ".into(),
         Kind::List(element) => format!("{}[]", data_type(element)),
         Kind::Object(fields) if fields.is_empty() => "JSON".into(),
         Kind::Object(fields) => {
@@ -43,6 +53,53 @@ pub(super) fn row_struct(alias: &str, fields: &[Field]) -> String {
         })
         .collect::<Vec<_>>();
     format!("struct_pack({})", items.join(", "))
+}
+
+pub(super) fn json_row(alias: &str, fields: &[Field]) -> String {
+    let fields = fields
+        .iter()
+        .map(|field| {
+            let name = ident(&field.name);
+            let value = json_value(&format!("{alias}.{name}"), &field.ty, 0);
+            format!("{name} := {value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("struct_pack({fields})")
+}
+
+fn json_value(value: &str, ty: &Type, depth: usize) -> String {
+    if !contains_kind(ty, &Kind::Float) {
+        return value.into();
+    }
+    match &ty.kind {
+        // JSON numbers must be finite. Encode the three special values as
+        // strings while retaining them as Float inside the query.
+        Kind::Float => format!(
+            "CASE WHEN isfinite({value}) THEN to_json({value}) \
+             WHEN isnan({value}) THEN to_json('NaN') \
+             WHEN {value} > 0 THEN to_json('Infinity') \
+             WHEN {value} < 0 THEN to_json('-Infinity') END"
+        ),
+        Kind::List(element) => {
+            let item = format!("santa_json_{depth}");
+            let mapped = json_value(&item, element, depth + 1);
+            format!("list_transform({value}, lambda {item}: {mapped})")
+        }
+        Kind::Object(fields) => {
+            let fields = fields
+                .iter()
+                .map(|field| {
+                    let access = format!("struct_extract({value}, {})", string(&field.name));
+                    let item = json_value(&access, &field.ty, depth + 1);
+                    format!("{} := {item}", ident(&field.name))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("CASE WHEN {value} IS NULL THEN NULL ELSE struct_pack({fields}) END")
+        }
+        _ => unreachable!("only Float and collections containing Float need JSON conversion"),
+    }
 }
 
 #[derive(Clone)]
@@ -81,7 +138,9 @@ fn needs_subquery(expr: &Expr, scope: &Scope<'_>) -> bool {
         match &expr.node {
             Collect(_) => true,
             Ref(_) | Literal(_) => false,
-            Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) => contains_collect(e),
+            Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Convert(e) => {
+                contains_collect(e)
+            }
             Binary(_, l, r) => contains_collect(l) || contains_collect(r),
             Object(fields) => fields.iter().any(|f| contains_collect(&f.expr)),
             List(items) => items.iter().any(contains_collect),
@@ -181,14 +240,13 @@ impl Translator<'_> {
                     .map(|field| {
                         let column = ident(&field.name);
                         let value = format!("q.{column}");
-                        if inline {
-                            value
+                        let value = if inline {
+                            cast(&value, &field.ty)
                         } else {
                             let path = format!("{name}.{}", field.name);
-                            let value =
-                                self.scan_value(&value, &field.ty, source.decimal_input, &path);
-                            format!("{value} AS {column}")
-                        }
+                            self.scan_value(&value, &field.ty, source.decimal_input, &path)
+                        };
+                        format!("{value} AS {column}")
                     })
                     .collect::<Vec<_>>();
                 let reader = &source.reader;
@@ -326,7 +384,7 @@ impl Translator<'_> {
     }
 
     fn scan_value(&mut self, value: &str, ty: &Type, input: DecimalInput, path: &str) -> String {
-        if input == DecimalInput::Declared || !has_decimal(ty) {
+        if input == DecimalInput::Declared || !contains_kind(ty, &Kind::Decimal) {
             return cast(value, ty);
         }
         match &ty.kind {
@@ -584,6 +642,18 @@ impl Translator<'_> {
                 )
             }
             Expression::Length(input) => format!("len({})", self.expr(input, scope)?),
+            Expression::Convert(input) => {
+                let value = self.expr(input, scope)?;
+                match (&expr.ty.kind, &input.ty.kind) {
+                    (Kind::Decimal, Kind::Float) => {
+                        checked_decimal(&value, DecimalInput::Native, "decimal()")
+                    }
+                    (Kind::Decimal, Kind::String) => {
+                        checked_decimal(&value, DecimalInput::Text, "decimal()")
+                    }
+                    _ => cast(&value, &expr.ty),
+                }
+            }
         })
     }
 
@@ -627,21 +697,25 @@ impl Translator<'_> {
     }
 }
 
-fn has_decimal(ty: &Type) -> bool {
+fn contains_kind(ty: &Type, target: &Kind) -> bool {
     match &ty.kind {
-        Kind::Decimal => true,
-        Kind::List(element) => has_decimal(element),
-        Kind::Object(fields) => fields.iter().any(|field| has_decimal(&field.ty)),
-        _ => false,
+        Kind::List(element) => contains_kind(element, target),
+        Kind::Object(fields) => fields.iter().any(|field| contains_kind(&field.ty, target)),
+        kind => kind == target,
     }
 }
 
 fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
     let operand = |value: &Expr| {
-        if !matches!(value.ty.kind, Kind::Boolean | Kind::Integer | Kind::String) {
+        if !value.ty.ordered_scalar() && value.ty.kind != Kind::Boolean {
             return false;
         }
         match &value.node {
+            Expression::Literal(Literal::Decimal(text)) => {
+                value.ty.kind == Kind::Decimal
+                    && !text.contains(['e', 'E'])
+                    && decimal_text_fits(text)
+            }
             Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
             Expression::Field(input, name) if matches!(input.node, Expression::Ref(id) if id == row) => {
                 schema
@@ -656,7 +730,11 @@ fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,
             left,
             right,
-        ) => left.ty.kind == right.ty.kind && operand(left) && operand(right),
+        ) => {
+            (left.ty.kind == right.ty.kind || left.ty.numeric() && right.ty.numeric())
+                && operand(left)
+                && operand(right)
+        }
         Expression::Unary(Unary::IsNull | Unary::IsNotNull, value) => operand(value),
         _ => expr.ty.kind == Kind::Boolean && operand(expr),
     }

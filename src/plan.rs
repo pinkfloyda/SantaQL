@@ -32,9 +32,21 @@ pub enum Kind {
     Boolean,
     Integer,
     Decimal,
+    Float,
     String,
+    Date,
+    Timestamp(TimestampPrecision),
+    TimestampTz,
     Object(Schema),
     List(Box<Type>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TimestampPrecision {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
 }
 
 impl Type {
@@ -56,7 +68,15 @@ impl Type {
     }
 
     pub fn numeric(&self) -> bool {
-        matches!(self.kind, Kind::Integer | Kind::Decimal)
+        matches!(self.kind, Kind::Integer | Kind::Decimal | Kind::Float)
+    }
+
+    pub fn ordered_scalar(&self) -> bool {
+        self.numeric()
+            || matches!(
+                self.kind,
+                Kind::String | Kind::Date | Kind::Timestamp(_) | Kind::TimestampTz
+            )
     }
 }
 
@@ -100,7 +120,20 @@ impl fmt::Display for Type {
             Kind::Boolean => write!(f, "Boolean")?,
             Kind::Integer => write!(f, "Integer")?,
             Kind::Decimal => write!(f, "Decimal")?,
+            Kind::Float => write!(f, "Float")?,
             Kind::String => write!(f, "String")?,
+            Kind::Date => write!(f, "Date")?,
+            Kind::Timestamp(unit) => write!(
+                f,
+                "{}",
+                match unit {
+                    TimestampPrecision::Seconds => "Timestamp(s)",
+                    TimestampPrecision::Milliseconds => "Timestamp(ms)",
+                    TimestampPrecision::Microseconds => "Timestamp",
+                    TimestampPrecision::Nanoseconds => "Timestamp(ns)",
+                }
+            )?,
+            Kind::TimestampTz => write!(f, "TimestampTZ")?,
             Kind::Object(fields) => {
                 write!(f, "{{")?;
                 comma(f, fields, |f, field| {
@@ -208,6 +241,7 @@ pub enum Expression {
     },
     Flatten(Box<Expr>),
     Length(Box<Expr>),
+    Convert(Box<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,6 +566,7 @@ impl Expr {
                 input.explain(f, depth)?;
                 write!(f, ")")?;
             }
+            Expression::Convert(input) => write!(f, "convert({input}, {:#})", self.ty)?,
         }
         if !concise {
             write!(f, ": {}", self.ty)?;

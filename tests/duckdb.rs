@@ -1477,53 +1477,213 @@ fn csv_decimal_import_checks_original_precision() {
 }
 
 #[test]
-fn parquet_decimal_import_checks_nested_floats_and_preserves_nulls() {
+fn parquet_floats_keep_binary_values_and_nested_nulls() {
     let temp = TempDir::new();
     let connection = Connection::open_in_memory().unwrap();
-    for (name, query) in [
-        (
-            "Exact",
-            "SELECT [{'f32': 0.1::FLOAT, 'f64': 1e20::DOUBLE, 'exact': 1.123456789000::DECIMAL(20,12)}, NULL, {'f32':NULL, 'f64':NULL, 'exact':NULL}] AS values, NULL::DOUBLE[] AS absent",
-        ),
-        ("Tiny", "SELECT [{'reading': 1e-12::DOUBLE}] AS values"),
-        (
-            "Fraction",
-            "SELECT [{'reading': 1.23456789012::DOUBLE}] AS values",
-        ),
-        ("Huge", "SELECT [{'reading': 1e30::DOUBLE}] AS values"),
-        ("Nan", "SELECT [{'reading': 'NaN'::DOUBLE}] AS values"),
-        (
-            "Infinity",
-            "SELECT [{'reading': 'Infinity'::DOUBLE}] AS values",
-        ),
-        (
-            "WideDecimal",
-            "SELECT [{'reading': 99.9999999999::DECIMAL(12,10)}] AS values",
-        ),
+    let path = temp.0.join("Measurements.parquet");
+    connection.execute_batch(&format!(
+        "COPY (SELECT 1 AS id, 0.1::DOUBLE + 0.2::DOUBLE AS reading,
+            [{{reading: 1e-12::DOUBLE}}, NULL, {{reading: 1e30::DOUBLE}}, {{reading: NULL}}] AS readings,
+            NULL::DOUBLE[] AS absent, 0.1::FLOAT AS single,
+            ['NaN'::DOUBLE, 'Infinity'::DOUBLE, '-Infinity'::DOUBLE, NULL, 1.25::DOUBLE] AS special
+         ) TO {} (FORMAT PARQUET)",
+        quote(&path),
+    )).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let rows = database
+        .run("Measurements { id, reading, readings, absent, single, special }")
+        .unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"id":1,"reading":0.30000000000000004,"readings":[{"reading":1e-12},null,{"reading":1e30},{"reading":null}],"absent":null,"single":0.10000000149011612,"special":["NaN","Infinity","-Infinity",null,1.25]}]"#,
+    ).unwrap();
+    assert_eq!(rows, expected);
+
+    assert_eq!(
+        database.run("Measurements { id }").unwrap(),
+        [json!({"id":1})]
+    );
+    let source = format!("read_parquet({})", quote(&path));
+    let query = "Measurements | filter reading < float('0.4') { plus: reading + 1, half: reading / 2, exact: decimal(float('0.125')) }";
+    let direct = format!(
+        "SELECT reading + 1 AS plus, reading / 2 AS half, 0.125::DECIMAL(38,9) AS exact FROM {source} WHERE reading < 0.4::DOUBLE"
+    );
+    assert_eq!(database.run(query).unwrap(), sql_rows(&connection, &direct));
+    let plan = database
+        .plan("Measurements | stats { mean: avg(reading), total: sum(reading), low: min(reading) }")
+        .unwrap();
+    assert!(
+        plan.schema
+            .iter()
+            .all(|field| field.ty.kind == santaql::plan::Kind::Float)
+    );
+    assert_eq!(
+        database.execute(&plan).unwrap(),
+        sql_rows(
+            &connection,
+            &format!(
+                "SELECT avg(reading) AS mean, sum(reading) AS total, min(reading) AS low FROM {source}"
+            )
+        )
+    );
+    assert!(
+        database
+            .run("Measurements { bad: decimal(reading) }")
+            .unwrap_err()
+            .to_string()
+            .contains("without loss")
+    );
+    assert!(
+        database
+            .run("Measurements { bad: reading / 0 }")
+            .unwrap_err()
+            .to_string()
+            .contains("division by zero")
+    );
+    assert!(
+        database
+            .plan("Measurements { invalid: reading // 1 }")
+            .is_err()
+    );
+}
+
+#[test]
+fn parquet_decimal_import_keeps_its_exactness_check() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    for (name, number) in [
+        ("Exact", "1.123456789000::DECIMAL(20,12)"),
+        ("Wide", "99.9999999999::DECIMAL(12,10)"),
     ] {
-        let path = temp.0.join(format!("{name}.parquet"));
         connection
             .execute_batch(&format!(
-                "COPY ({query}) TO {} (FORMAT PARQUET)",
-                quote(&path)
+                "COPY (SELECT [{{reading: {number}}}, NULL] AS readings) TO {} (FORMAT PARQUET)",
+                quote(&temp.0.join(format!("{name}.parquet"))),
             ))
             .unwrap();
     }
     let database = Database::open_folder(&temp.0).unwrap();
-    let actual = database.run("Exact { values, absent }").unwrap();
-    let expected: Vec<Value> = serde_json::from_str(
-        r#"[{"values":[{"f32":0.100000000,"f64":100000000000000000000.000000000,"exact":1.123456789},null,{"f32":null,"f64":null,"exact":null}],"absent":null}]"#,
-    ).unwrap();
-    assert_eq!(actual, expected);
-    for name in ["Tiny", "Fraction", "Huge", "Nan", "Infinity", "WideDecimal"] {
-        let error = database.run(&format!("{name} {{ values }}")).unwrap_err();
-        assert!(
-            error.to_string().contains(&format!(
-                "{name}.values[].reading: value cannot be represented without loss as Decimal(38,9)"
-            )),
-            "{error}"
-        );
-    }
+    let expected: Vec<Value> =
+        serde_json::from_str(r#"[{"readings":[{"reading":1.123456789},null]}]"#).unwrap();
+    assert_eq!(database.run("Exact { readings }").unwrap(), expected);
+    let error = database.run("Wide { readings }").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Wide.readings[].reading: value cannot be represented without loss"),
+        "{error}"
+    );
+}
+
+#[test]
+fn parquet_dates_and_timestamps_match_duckdb_and_allow_mixed_folders() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Other.csv"), "id,name\n1,first\n").unwrap();
+    let path = temp.0.join("Events.parquet");
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(&format!(
+        "COPY (SELECT * FROM (VALUES
+            (1, DATE '2026-12-28', TIMESTAMP '2500-01-01 00:00:00.123456', TIMESTAMP_NS '2026-12-28 12:30:00.123456789', TIMESTAMPTZ '2026-12-28 12:30:00+00'),
+            (2, DATE '2026-12-29', TIMESTAMP '2026-12-29 00:00:00', TIMESTAMP_NS '2026-12-28 12:30:00.123456790', TIMESTAMPTZ '2026-12-29 12:30:00+00'),
+            (3, NULL, NULL, NULL, NULL)
+         ) AS t(id, day, captured, precise, instant)) TO {} (FORMAT PARQUET)",
+        quote(&path),
+    )).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let source = format!("read_parquet({})", quote(&path));
+    assert_eq!(
+        database.run("Other { name }").unwrap(),
+        [json!({"name":"first"})]
+    );
+    let schema = &database.catalog()["Events"];
+    assert_eq!(
+        schema
+            .iter()
+            .map(|field| format!("{:#}", field.ty))
+            .collect::<Vec<_>>(),
+        [
+            "Integer",
+            "Date",
+            "Timestamp",
+            "Timestamp(ns)",
+            "TimestampTZ"
+        ]
+    );
+    assert_eq!(
+        database.run("Events | order by id").unwrap(),
+        sql_rows(&connection, &format!("SELECT * FROM {source} ORDER BY id"))
+    );
+    let filtered = "Events | filter day >= date('2026-12-28') and precise < timestamp_ns('2026-12-28 12:30:00.123456790') { id, captured, precise, instant }";
+    let direct = format!(
+        "SELECT id, captured, precise, instant FROM {source} WHERE day >= DATE '2026-12-28' AND precise < TIMESTAMP_NS '2026-12-28 12:30:00.123456790'"
+    );
+    assert_eq!(
+        database.run(filtered).unwrap(),
+        sql_rows(&connection, &direct)
+    );
+    let aggregates =
+        "Events | stats { latest: max(captured), earliest: min(day), instant: min(instant) }";
+    let direct = format!(
+        "SELECT max(captured) AS latest, min(day) AS earliest, min(instant) AS instant FROM {source}"
+    );
+    assert_eq!(
+        database.run(aggregates).unwrap(),
+        sql_rows(&connection, &direct)
+    );
+    assert_eq!(
+        database
+            .run("Events | filter instant == timestamp_tz('2026-12-28 12:30:00+00') { id }")
+            .unwrap(),
+        [json!({"id":1})]
+    );
+    assert!(
+        database
+            .plan("Events | filter day == '2026-12-28'")
+            .is_err()
+    );
+    assert!(
+        database
+            .plan("Events | filter instant == captured")
+            .is_err()
+    );
+}
+
+#[test]
+fn json_schema_can_opt_into_float_and_temporal_types() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Events.json"),
+        r#"[{"reading":1e-12,"day":"2026-12-29","time":"2026-12-29T12:34:56"}]"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("Events.schema.json"),
+        r#"{"reading":"Float","day":"Date","time":"Timestamp"}"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let rows = database.run("Events { day, reading, time }").unwrap();
+    assert_eq!(rows[0]["reading"].as_f64(), Some(1e-12));
+    assert_eq!(rows[0]["day"], "2026-12-29");
+    assert!(rows[0]["time"].as_str().unwrap().contains("12:34:56"));
+}
+
+#[test]
+fn json_infers_float_for_numbers_outside_decimal_precision() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Readings.json"),
+        r#"[{"reading":1e-12,"exact":1000e-12},{"reading":1,"exact":0.01}]"#,
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let schema = &database.catalog()["Readings"];
+    assert_eq!(schema[0].ty.kind, santaql::plan::Kind::Decimal);
+    assert_eq!(schema[1].ty.kind, santaql::plan::Kind::Float);
+    let rows = database.run("Readings | order by reading").unwrap();
+    assert_eq!(rows[0]["reading"].as_f64(), Some(1e-12));
+    assert_eq!(rows[1]["reading"].as_f64(), Some(1.0));
+    let exact: Value = serde_json::from_str("0.000000001").unwrap();
+    assert_eq!(rows[0]["exact"], exact);
 }
 
 #[test]
@@ -1532,36 +1692,36 @@ fn native_parquet_scan_pushes_down_filters_without_skipping_projection_errors() 
     let path = temp.0.join("Data.parquet");
     let connection = Connection::open_in_memory().unwrap();
     connection.execute_batch(&format!(
-        "COPY (SELECT id, md5(id::VARCHAR) AS payload FROM range(0, 10000) AS t(id)) TO {} (FORMAT PARQUET)",
+        "COPY (SELECT id, md5(id::VARCHAR) AS payload, id::INTEGER AS small, id::DOUBLE / 8 AS reading, DATE '2026-12-29' AS day, TIMESTAMP '2026-12-29 12:34:56' AS stamp FROM range(0, 10000) AS t(id)) TO {} (FORMAT PARQUET)",
         quote(&path),
     )).unwrap();
     let database = Database::open_folder(&temp.0).unwrap();
-    assert_eq!(
-        database
-            .run("Data | filter id >= 9990 | stats { rows: count() }")
-            .unwrap(),
-        [json!({"rows":10})]
-    );
-
-    let plan = database
-        .plan("Data | filter id >= 9990 | stats { rows: count() }")
-        .unwrap();
-    let sql = database.sql(&plan).unwrap();
     connection
         .execute_batch("SET disabled_optimizers = 'cte_filter_pusher'")
         .unwrap();
-    let explain: String = connection
-        .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
-            row.get(1)
-        })
-        .unwrap();
-    assert!(
-        explain.contains("READ_PARQUET")
-            && explain.contains("\"Filters\"")
-            && explain.contains("9990"),
-        "{explain}"
-    );
-    assert!(!explain.contains("payload"), "{explain}");
+    for (predicate, threshold, rows, unused) in [
+        ("id >= 9990", "9990", 10, "reading"),
+        ("reading >= 1249.75", "1249.75", 2, "id"),
+    ] {
+        let query = format!("Data | filter {predicate} | stats {{ rows: count() }}");
+        let plan = database.plan(&query).unwrap();
+        assert_eq!(database.execute(&plan).unwrap(), [json!({"rows":rows})]);
+        let sql = database.sql(&plan).unwrap();
+        let explain: String = connection
+            .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
+                row.get(1)
+            })
+            .unwrap();
+        assert!(
+            explain.contains("READ_PARQUET")
+                && explain.contains("\"Filters\"")
+                && explain.contains(threshold),
+            "{explain}"
+        );
+        for name in ["payload", "small", "day", "stamp", unused] {
+            assert!(!explain.contains(&format!("\"{name}\"")), "{explain}");
+        }
+    }
 
     let error = database
         .run("Data { id, ratio: 1 / id } | filter id > 0 { ratio }")

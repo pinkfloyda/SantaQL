@@ -1735,7 +1735,7 @@ fn native_parquet_scan_pushes_down_filters_without_skipping_projection_errors() 
 }
 
 #[test]
-fn parquet_and_pushes_down_simple_comparisons_and_preserves_short_circuit_errors() {
+fn parquet_boolean_filters_push_down_simple_comparisons_and_preserve_short_circuit_errors() {
     let temp = TempDir::new();
     let path = temp.0.join("Data.parquet");
     let connection = Connection::open_in_memory().unwrap();
@@ -1748,41 +1748,75 @@ fn parquet_and_pushes_down_simple_comparisons_and_preserves_short_circuit_errors
         ))
         .unwrap();
     let database = Database::open_folder(&temp.0).unwrap();
-    let query = "Data | filter id >= 9900 and (id < 9990 and k == 5) | stats { rows: count() }";
-    let direct = format!(
-        "SELECT count(*) AS rows FROM read_parquet({}) WHERE id >= 9900 AND id < 9990 AND k = 5",
-        quote(&path),
-    );
-    assert_eq!(database.run(query).unwrap(), sql_rows(&connection, &direct));
-    let plan = database.plan(query).unwrap();
-    let sql = database.sql(&plan).unwrap();
-    assert!(!sql.contains("list_transform"), "{sql}");
     connection
         .execute_batch("SET disabled_optimizers = 'cte_filter_pusher'")
         .unwrap();
-    let explain: String = connection
-        .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
-            row.get(1)
-        })
-        .unwrap();
-    assert!(
-        explain.contains("READ_PARQUET") && explain.contains("\"Filters\""),
-        "{explain}"
-    );
-    assert!(
-        explain.contains("id>=9900") && explain.contains("id<9990") && explain.contains("k=5"),
-        "{explain}"
-    );
-    assert!(
-        !explain.contains("\"narrow\"") && !explain.contains("\"reading\""),
-        "{explain}"
-    );
+    for (predicate, direct, scan_filters) in [
+        (
+            "id >= 9900 and (id < 9990 and k == 5)",
+            "id >= 9900 AND id < 9990 AND k = 5",
+            &["id>=9900", "id<9990", "k=5"][..],
+        ),
+        (
+            "id == 5 or id == 7",
+            "id = 5 OR id = 7",
+            &["id=5", "id=7"][..],
+        ),
+        (
+            "k == 5 or id == 0 and id < 3",
+            "k = 5 OR (id = 0 AND id < 3)",
+            &[][..],
+        ),
+    ] {
+        let query = format!("Data | filter {predicate} | stats {{ rows: count() }}");
+        let direct = format!(
+            "SELECT count(*) AS rows FROM read_parquet({}) WHERE {direct}",
+            quote(&path)
+        );
+        assert_eq!(
+            database.run(&query).unwrap(),
+            sql_rows(&connection, &direct)
+        );
+        let sql = database.sql(&database.plan(&query).unwrap()).unwrap();
+        assert!(!sql.contains("list_transform"), "{sql}");
+        let explain: String = connection
+            .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
+                row.get(1)
+            })
+            .unwrap();
+        assert!(explain.contains("READ_PARQUET"), "{explain}");
+        if !scan_filters.is_empty() {
+            assert!(explain.contains("\"Filters\""), "{explain}");
+            assert!(
+                scan_filters.iter().all(|filter| explain.contains(filter)),
+                "{explain}"
+            );
+        }
+        assert!(
+            !explain.contains("\"narrow\"") && !explain.contains("\"reading\""),
+            "{explain}"
+        );
+    }
 
-    let guarded = "Data | filter id != 0 and 1 / id > 0 | stats { rows: count() }";
-    assert_eq!(database.run(guarded).unwrap(), [json!({"rows":9999})]);
+    for (predicate, count) in [
+        ("id != 0 and 1 / id > 0", 9999),
+        ("id == 0 or 1 / id > 0", 10000),
+        ("id != 0 or id + 9223372036854775807 > 0", 10000),
+    ] {
+        let guarded = format!("Data | filter {predicate} | stats {{ rows: count() }}");
+        assert_eq!(database.run(&guarded).unwrap(), [json!({"rows":count})]);
+        assert!(
+            database
+                .sql(&database.plan(&guarded).unwrap())
+                .unwrap()
+                .contains("list_transform")
+        );
+    }
     for query in [
         "Data | filter 1 / id > 0 and id != 0",
         "Data | filter k == 5 and 1 / id > 0",
+        "Data | filter 1 / id > 0 or id == 0",
+        "Data | filter k == 5 or 1 / id > 0",
     ] {
         let error = database.run(query).unwrap_err();
         assert!(error.to_string().contains("division by zero"), "{error}");

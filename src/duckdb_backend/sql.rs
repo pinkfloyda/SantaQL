@@ -385,12 +385,17 @@ impl Translator<'_> {
     }
 
     fn scan_condition(&mut self, expr: &Expr, scope: &Scope<'_>) -> Result<String> {
-        // The caller has checked every operand. SQL AND has the same truth
-        // table, and evaluating these operands out of order cannot hide an error.
-        if let Expression::Binary(Binary::And, left, right) = &expr.node {
+        // The caller has checked every operand. Native SQL preserves the truth
+        // tables, and evaluating these operands out of order cannot hide an error.
+        if let Expression::Binary(operator @ (Binary::And | Binary::Or), left, right) = &expr.node {
+            let operator = if *operator == Binary::And {
+                "AND"
+            } else {
+                "OR"
+            };
             let left = self.scan_condition(left, scope)?;
             let right = self.scan_condition(right, scope)?;
-            Ok(format!("(({left}) AND ({right}))"))
+            Ok(format!("(({left}) {operator} ({right}))"))
         } else {
             self.expr(expr, scope)
         }
@@ -739,7 +744,7 @@ fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
         }
     };
     match &expr.node {
-        Expression::Binary(Binary::And, left, right) => {
+        Expression::Binary(Binary::And | Binary::Or, left, right) => {
             simple_scan_filter(left, row, schema) && simple_scan_filter(right, row, schema)
         }
         Expression::Binary(

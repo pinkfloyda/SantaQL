@@ -130,27 +130,7 @@ impl Database {
         let filename = sql::string(&literal_glob(path_text));
         let (reader, schema, decimal_input, inline_scan) = match format {
             Format::Csv => {
-                let sample_size = sample.map_or(-1, |rows| rows as i64);
-                let options = format!(
-                    "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR']"
-                );
-                let reader = format!("read_csv_auto({options})");
-                let (schema, _) = self
-                    .inspect(&reader, DecimalInput::Text)
-                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-                let overrides = schema
-                    .iter()
-                    .filter(|field| field.ty.kind == Kind::Decimal)
-                    .map(|field| format!("{}: 'VARCHAR'", sql::string(&field.name)))
-                    .collect::<Vec<_>>();
-                let reader = if overrides.is_empty() {
-                    reader
-                } else {
-                    format!(
-                        "read_csv_auto({options}, types = {{{}}})",
-                        overrides.join(", ")
-                    )
-                };
+                let (reader, schema) = self.csv_source(&path, &filename, sample)?;
                 (reader, schema, DecimalInput::Text, false)
             }
             Format::Parquet => {
@@ -191,6 +171,67 @@ impl Database {
             },
         );
         Ok(())
+    }
+
+    fn csv_source(
+        &self,
+        path: &Path,
+        filename: &str,
+        sample: Option<usize>,
+    ) -> Result<(String, Schema)> {
+        let sample_size = sample.map_or(-1, |rows| rows as i64);
+        let options = format!(
+            "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR']"
+        );
+        let reader = format!("read_csv_auto({options})");
+        let (mut schema, _) = self
+            .inspect(&reader, DecimalInput::Text)
+            .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+
+        let sidecar = path.with_extension("schema.json");
+        let mut overrides = BTreeMap::new();
+        if let Some(declarations) = json_schema::read_sidecar(&sidecar)? {
+            for declaration in declarations {
+                if matches!(declaration.ty.kind, Kind::Object(_) | Kind::List(_)) {
+                    return error(format!(
+                        "{}: CSV column {:?} requires a scalar type",
+                        sidecar.display(),
+                        declaration.name
+                    ));
+                }
+                let field = schema
+                    .iter_mut()
+                    .find(|field| field.name == declaration.name)
+                    .ok_or_else(|| {
+                        Error(format!(
+                            "{}: unknown CSV column {:?}",
+                            sidecar.display(),
+                            declaration.name
+                        ))
+                    })?;
+                overrides.insert(declaration.name, sql::data_type(&declaration.ty));
+                field.ty = declaration.ty;
+            }
+        }
+        for field in &schema {
+            if field.ty.kind == Kind::Decimal {
+                // Preserve the original CSV spelling for the exactness check.
+                overrides.insert(field.name.clone(), "VARCHAR".into());
+            }
+        }
+        let reader = if overrides.is_empty() {
+            reader
+        } else {
+            let types = overrides
+                .iter()
+                .map(|(name, data_type)| {
+                    format!("{}: {}", sql::string(name), sql::string(data_type))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("read_csv_auto({options}, types = {{{types}}})")
+        };
+        Ok((reader, schema))
     }
 
     fn inspect(&self, source: &str, input: DecimalInput) -> Result<(Schema, bool)> {

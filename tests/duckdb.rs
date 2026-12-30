@@ -1523,6 +1523,59 @@ fn csv_decimal_import_checks_original_precision() {
 }
 
 #[test]
+fn csv_sidecar_overrides_only_declared_columns_in_batch_and_interactive_loads() {
+    let temp = TempDir::new();
+    let data = temp.0.join("Measurements.csv");
+    let sidecar = temp.0.join("Measurements.schema.json");
+    fs::write(&data, "id,reading,amount\n1,0.30000000000000004,1234567890123456.123456789\n2,1e-12,0.125\n3,NaN,\n").unwrap();
+    fs::write(&sidecar, r#"{"reading":"Float"}"#).unwrap();
+
+    let batch = Database::open_folder(&temp.0).unwrap();
+    let mut interactive = Database::new().unwrap();
+    interactive
+        .register_sampled_file("Measurements", &data)
+        .unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"id":1,"reading":0.30000000000000004,"amount":1234567890123456.123456789},{"id":2,"reading":1e-12,"amount":0.125000000},{"id":3,"reading":"NaN","amount":null}]"#,
+    ).unwrap();
+    for database in [&batch, &interactive] {
+        let schema = &database.catalog()["Measurements"];
+        assert_eq!(
+            schema
+                .iter()
+                .map(|field| format!("{:#}", field.ty))
+                .collect::<Vec<_>>(),
+            ["Integer", "Float", "Decimal"]
+        );
+        assert_eq!(
+            database
+                .run("Measurements { id, reading, amount } | order by id")
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            database.run("Measurements { id } | order by id").unwrap(),
+            [json!({"id":1}), json!({"id":2}), json!({"id":3})]
+        );
+    }
+
+    for (declaration, message) in [
+        (r#"{"missing":"Float"}"#, "unknown CSV column"),
+        (r#"{"reading":["Float"]}"#, "requires a scalar type"),
+    ] {
+        fs::write(&sidecar, declaration).unwrap();
+        let error = Database::open_folder(&temp.0)
+            .err()
+            .expect("expected a sidecar error");
+        assert!(
+            error.to_string().contains("Measurements.schema.json")
+                && error.to_string().contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn parquet_floats_keep_binary_values_and_nested_nulls() {
     let temp = TempDir::new();
     let connection = Connection::open_in_memory().unwrap();

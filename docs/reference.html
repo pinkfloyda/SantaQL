@@ -419,6 +419,10 @@ Confirmed { id, nights } | order by id</code></pre><p>Output</p><pre><code>[
 <h2>Input files and schemas</h2>
 <p>The CLI scans one local folder. Recognized extensions are <code>.csv</code>, <code>.json</code>, <code>.jsonl</code>, <code>.ndjson</code>, <code>.parquet</code>, and <code>.pq</code>. A CSV uses a header row. JSON accepts records, arrays of records, and newline-delimited records. Parquet accepts supported scalar, Struct, and List columns. Filenames must have unique stems. Hidden files and schema companions are skipped as relation sources.</p>
 <p>Decimal supports up to 29 digits before the decimal point and nine after it. CSV and Parquet columns mapped to Decimal report an error when a value cannot be converted without loss.</p>
+<h3 id="csv-column-types">CSV column types in source builds</h3>
+<p>To read the <code>reading</code> column in <code>Measurements.csv</code> as Float, put <code>Measurements.schema.json</code> beside it with the following contents. SantaQL matches the column name to its CSV header and infers the types of any columns omitted from the sidecar.</p>
+<pre><code>{&quot;reading&quot;: &quot;Float&quot;}</code></pre>
+<p>Use Float for approximate values such as <code>0.30000000000000004</code> or <code>1e-12</code>. Use Decimal for exact values within its precision and scale. CSV sidecars accept scalar types.</p>
 <h3 id="native-input-types">Float and temporal values</h3>
 <p>SantaQL preserves Parquet floating-point columns as <code>Float</code> using binary64 values. Narrowing a Float to Decimal with <code>decimal(value)</code> requires a lossless round trip. Use <code>float('1e-12')</code> for a Float constant supplied as text. Arithmetic and aggregates involving Float inputs can return Float, and mixed numeric expressions widen to Float. JSON output writes finite Floats as numbers and writes non-finite values as the strings <code>NaN</code>, <code>Infinity</code>, and <code>-Infinity</code>.</p>
 <p>Parquet Date and Timestamp columns keep their native types, including nanosecond precision for timestamps without a time zone. Use <code>date('2026-12-29')</code>, <code>timestamp('2026-12-29T12:00:00')</code>, <code>timestamp_ns('2026-12-29T12:00:00.123456789')</code>, or <code>timestamp_tz('2026-12-29T12:00:00+00:00')</code> to compare them with explicit values. The CLI displays dates and timestamps as JSON strings. Zoned and unzoned timestamps require compatible operands.</p>
@@ -431,7 +435,7 @@ Confirmed { id, nights } | order by id</code></pre><p>Output</p><pre><code>[
   &quot;rooms&quot;: [{&quot;kind&quot;: &quot;String&quot;, &quot;nightly&quot;: &quot;Integer&quot;, &quot;amenities&quot;: [&quot;String&quot;]}]
 }</code></pre>
 <h3>Inspect the directory schema</h3>
-<p>Use <code>--scan</code> with a data directory and no query. The command prints each relation's field names and types, including fields supplied by JSON sidecars. Every source is a <code>Bag</code> of Objects. Nested braces show Objects and <code>List&lt;T&gt;</code> shows the element type. Source fields and List elements can be null.</p>
+<p>Use <code>--scan</code> with a data directory and no query. The command prints each relation's field names and types, including types supplied by schema sidecars. Every source is a <code>Bag</code> of Objects. Nested braces show Objects and <code>List&lt;T&gt;</code> shows the element type. Source fields and List elements can be null.</p>
 <pre><code>santaql examples/travel/hotels/quickstart/data --scan</code></pre>
 <pre><code>Booking: Bag&lt;{
   id: String

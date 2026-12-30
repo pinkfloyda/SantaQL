@@ -15,18 +15,24 @@ use crate::{
     plan::{Field, Kind, Schema, TimestampPrecision, Type},
 };
 
-pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
-    let mut sidecar = path.to_owned();
-    sidecar.set_extension("schema.json");
-    if sidecar.is_file() {
-        let input = File::open(&sidecar).map_err(io_error(&sidecar))?;
-        let declaration = serde_json::from_reader(input)
-            .map_err(|error| Error(format!("{}: {error}", sidecar.display())))?;
-        return declared(declaration)
-            .and_then(object)
-            .map_err(|error| Error(format!("{}: {error}", sidecar.display())));
+pub(super) fn read_sidecar(sidecar: &Path) -> Result<Option<Schema>> {
+    if !sidecar.is_file() {
+        return Ok(None);
     }
+    let input = File::open(sidecar).map_err(io_error(sidecar))?;
+    let declaration = serde_json::from_reader(input)
+        .map_err(|error| Error(format!("{}: {error}", sidecar.display())))?;
+    declared(declaration)
+        .and_then(object)
+        .map(Some)
+        .map_err(|error| Error(format!("{}: {error}", sidecar.display())))
+}
 
+pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
+    let sidecar = path.with_extension("schema.json");
+    if let Some(schema) = read_sidecar(&sidecar)? {
+        return Ok(schema);
+    }
     let mut input = BufReader::new(File::open(path).map_err(io_error(path))?);
     let mut schema = Type::object(Vec::new(), false);
     let source_error = |error: serde_json::Error| Error(format!("{}: {error}", path.display()));

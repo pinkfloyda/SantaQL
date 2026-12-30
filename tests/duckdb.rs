@@ -2138,6 +2138,73 @@ fn cli_schema_sampling_limits_inference_without_limiting_query_rows() {
 }
 
 #[test]
+fn batch_cli_warns_and_skips_unsupported_parquet_schemas() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Good.csv"), "id\n42\n").unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    for (name, value) in [
+        ("MapData", "map(['one'], [1])"),
+        ("ClockData", "TIME '12:34:56'"),
+        ("BytesData", "'abc'::BLOB"),
+    ] {
+        connection
+            .execute_batch(&format!(
+                "COPY (SELECT {value} AS unsupported) TO {} (FORMAT PARQUET)",
+                quote(&temp.0.join(format!("{name}.parquet"))),
+            ))
+            .unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&["-q", "Good { id }"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
+        json!([{"id":42}])
+    );
+    let warnings = String::from_utf8_lossy(&result.stderr);
+    for name in ["MapData.parquet", "ClockData.parquet", "BytesData.parquet"] {
+        assert!(
+            warnings
+                .lines()
+                .any(|line| line.contains("warning: skipped")
+                    && line.contains(name)
+                    && line.contains("unsupported file data type")),
+            "{warnings}"
+        );
+    }
+    let catalog = run(&["--scan"]);
+    assert!(catalog.status.success());
+    let schema = String::from_utf8_lossy(&catalog.stdout);
+    assert!(schema.contains("Good: Bag"));
+    assert!(!schema.contains("MapData"));
+
+    let unavailable = run(&["-q", "MapData"]);
+    assert!(!unavailable.status.success());
+    let diagnostics = String::from_utf8_lossy(&unavailable.stderr);
+    assert!(
+        diagnostics.contains("MapData.parquet") && diagnostics.contains("unknown relation"),
+        "{diagnostics}"
+    );
+    assert!(Database::open_folder(&temp.0).is_err());
+
+    fs::write(temp.0.join("MapData.csv"), "id\n1\n").unwrap();
+    let duplicate = run(&["-q", "Good"]);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate source name"));
+}
+
+#[test]
 fn list_and_object_literals_and_length_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

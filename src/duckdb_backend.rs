@@ -86,6 +86,25 @@ enum DecimalInput {
     Native,
 }
 
+enum RegistrationError {
+    Invalid(Error),
+    UnsupportedParquetSchema(Error),
+}
+
+impl From<Error> for RegistrationError {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl RegistrationError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Invalid(error) | Self::UnsupportedParquetSchema(error) => error,
+        }
+    }
+}
+
 impl Database {
     pub fn new() -> Result<Self> {
         let connection = Connection::open_in_memory().map_err(duckdb_error)?;
@@ -106,11 +125,29 @@ impl Database {
     /// Infer CSV and JSON schemas from a sample when a row count is supplied.
     /// Queries still read the full source, and Parquet always uses metadata.
     pub fn open_folder_with_sample(path: impl AsRef<Path>, sample: Option<usize>) -> Result<Self> {
+        Self::load_folder(path.as_ref(), sample, false).map(|(database, _)| database)
+    }
+
+    /// Load usable sources and report Parquet files whose schemas cannot be represented.
+    /// Other errors, including duplicate source names, still stop the load.
+    pub fn open_folder_skipping_unsupported(
+        path: impl AsRef<Path>,
+        sample: Option<usize>,
+    ) -> Result<(Self, Vec<Error>)> {
+        Self::load_folder(path.as_ref(), sample, true)
+    }
+
+    fn load_folder(
+        path: &Path,
+        sample: Option<usize>,
+        skip_unsupported: bool,
+    ) -> Result<(Self, Vec<Error>)> {
         if sample.is_some_and(|rows| rows == 0 || i64::try_from(rows).is_err()) {
             return error("schema sample size must be a positive signed 64-bit row count");
         }
-        let path = path.as_ref();
         let mut database = Self::new()?;
+        let mut names = BTreeSet::new();
+        let mut warnings = Vec::new();
         let mut paths = fs::read_dir(path)
             .map_err(io_error(path))?
             .map(|entry| entry.map(|entry| entry.path()))
@@ -132,11 +169,24 @@ impl Database {
             let name = path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| Error(format!("file name must be valid UTF-8: {}", path.display())))?
-                .to_owned();
-            database.register(&name, &path, format, sample)?;
+                .ok_or_else(|| {
+                    Error(format!("file name must be valid UTF-8: {}", path.display()))
+                })?;
+            if !names.insert(name.to_owned()) {
+                return error(format!(
+                    "duplicate source name {name:?} while registering {}",
+                    path.display()
+                ));
+            }
+            match database.register(name, &path, format, sample) {
+                Ok(()) => {}
+                Err(RegistrationError::UnsupportedParquetSchema(error)) if skip_unsupported => {
+                    warnings.push(error)
+                }
+                Err(error) => return Err(error.into_error()),
+            }
         }
-        Ok(database)
+        Ok((database, warnings))
     }
 
     pub fn register_file(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
@@ -157,6 +207,7 @@ impl Database {
         let format = Format::of(path)
             .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
         self.register(name, path, format, sample)
+            .map_err(RegistrationError::into_error)
     }
 
     fn register(
@@ -165,12 +216,13 @@ impl Database {
         path: &Path,
         format: Format,
         sample: Option<usize>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), RegistrationError> {
         if self.catalog.contains_key(name) {
-            return error(format!(
+            return Err(Error(format!(
                 "duplicate source name {name:?} while registering {}",
                 path.display()
-            ));
+            ))
+            .into());
         }
         let path = path.canonicalize().map_err(io_error(path))?;
         let path_text = path
@@ -184,9 +236,7 @@ impl Database {
             }
             Format::Parquet => {
                 let reader = format!("read_parquet({filename})");
-                let (schema, inline_scan) = self
-                    .inspect_parquet(&reader)
-                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+                let (schema, inline_scan) = self.inspect_parquet(&reader, &path)?;
                 (
                     Reader::Fixed(reader),
                     schema,
@@ -374,18 +424,29 @@ impl Database {
         ))
     }
 
-    fn inspect_parquet(&self, source: &str) -> Result<(Schema, bool)> {
+    fn inspect_parquet(
+        &self,
+        source: &str,
+        path: &Path,
+    ) -> std::result::Result<(Schema, bool), RegistrationError> {
+        let read_error = |error| Error(format!("{}: {}", path.display(), duckdb_error(error)));
         let mut statement = self
             .connection
             .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
-            .map_err(duckdb_error)?;
-        let rows = statement.query_arrow([]).map_err(duckdb_error)?;
+            .map_err(read_error)?;
+        let rows = statement.query_arrow([]).map_err(read_error)?;
         let physical = rows.get_schema();
         let fields = physical.fields();
         let schema = fields
             .iter()
             .map(|field| arrow_field(field))
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .map_err(|error| {
+                RegistrationError::UnsupportedParquetSchema(Error(format!(
+                    "{}: {error}",
+                    path.display()
+                )))
+            })?;
         let inline_scan = fields
             .iter()
             .all(|field| total_parquet_cast(field.data_type()));

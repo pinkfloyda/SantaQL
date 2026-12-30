@@ -107,7 +107,7 @@ pub(super) fn run() -> Result<()> {
                 ));
             }
         };
-        let database = Database::open_folder_with_sample(folder, sample)?;
+        let database = open_data(folder, sample)?;
         return write_terminal_output(BLUE, |out| write_catalog(out, database.catalog()));
     }
     let input = match (input, paths.as_slice()) {
@@ -140,8 +140,7 @@ pub(super) fn run() -> Result<()> {
         Input::File(path) => fs::read_to_string(&path)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?,
     };
-    let database =
-        Database::open_folder_with_sample(data.unwrap_or_else(|| PathBuf::from(".")), sample)?;
+    let database = open_data(data.unwrap_or_else(|| PathBuf::from(".")), sample)?;
     let plan = database.plan(&query)?;
     match output {
         Output::Rows => {
@@ -156,6 +155,14 @@ pub(super) fn run() -> Result<()> {
         Output::Scan => unreachable!("scan is handled before loading a query"),
     }
     Ok(())
+}
+
+fn open_data(folder: PathBuf, sample: Option<usize>) -> Result<Database> {
+    let (database, warnings) = Database::open_folder_skipping_unsupported(folder, sample)?;
+    for warning in warnings {
+        eprintln!("santaql: warning: skipped {warning}");
+    }
+    Ok(database)
 }
 
 fn write_terminal_output(

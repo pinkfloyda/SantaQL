@@ -4,7 +4,11 @@ use std::{
     path::PathBuf,
 };
 
-use santaql::{Error, Result, duckdb_backend::Database};
+use santaql::{
+    Error, Result,
+    duckdb_backend::Database,
+    plan::{Plan, Relation},
+};
 
 use super::schema::write_catalog;
 
@@ -144,6 +148,11 @@ pub(super) fn run() -> Result<()> {
     let plan = database.plan(&query)?;
     match output {
         Output::Rows => {
+            if has_intermediate_order(&plan, true) {
+                eprintln!(
+                    "santaql: warning: an intermediate order by does not guarantee result order"
+                );
+            }
             let (json, _) = database.execute_json(&plan)?;
             write_terminal_output(GREEN, |out| writeln!(out, "{json}"))?;
         }
@@ -152,6 +161,25 @@ pub(super) fn run() -> Result<()> {
         Output::Scan => unreachable!("scan is handled before loading a query"),
     }
     Ok(())
+}
+
+fn has_intermediate_order(plan: &Plan, final_stage: bool) -> bool {
+    match &plan.node {
+        Relation::Order { input, limit, .. } => {
+            (!final_stage && limit.is_none()) || has_intermediate_order(input, false)
+        }
+        Relation::Join { left, right, .. } => {
+            has_intermediate_order(left, false) || has_intermediate_order(right, false)
+        }
+        Relation::Filter { input, .. }
+        | Relation::Project { input, .. }
+        | Relation::Expand { input, .. }
+        | Relation::Aggregate { input, .. }
+        | Relation::Distinct(input)
+        | Relation::Limit { input, .. } => has_intermediate_order(input, false),
+        Relation::Named { input, .. } => has_intermediate_order(input, false),
+        Relation::Scan(_) => false,
+    }
 }
 
 fn open_data(folder: PathBuf, sample: Option<usize>) -> Result<Database> {

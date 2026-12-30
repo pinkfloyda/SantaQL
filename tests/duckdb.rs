@@ -2343,6 +2343,38 @@ fn cli_schema_sampling_limits_inference_without_limiting_query_rows() {
 }
 
 #[test]
+fn cli_warns_about_intermediate_order_without_warning_for_top_n_or_list_order() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Numbers.csv"), "id\n1\n2\n").unwrap();
+    for (query, warned) in [
+        ("Numbers | order by id desc { id }", true),
+        ("Numbers | order by id desc", false),
+        ("Numbers | order by id desc | limit 1 { id }", false),
+        (
+            "Numbers { ordered: collect(Numbers { id } | order by id) }",
+            false,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(["-q", query])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("intermediate order by"),
+            warned,
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn batch_cli_warns_and_skips_unsupported_parquet_schemas() {
     use std::process::Command;
     let temp = TempDir::new();

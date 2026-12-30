@@ -1735,6 +1735,61 @@ fn native_parquet_scan_pushes_down_filters_without_skipping_projection_errors() 
 }
 
 #[test]
+fn parquet_and_pushes_down_simple_comparisons_and_preserves_short_circuit_errors() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Data.parquet");
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT id, CASE WHEN id % 2 = 0 THEN NULL ELSE id % 17 END AS k,
+                      id::INTEGER AS narrow, id::DOUBLE / 8 AS reading
+               FROM range(0, 10000) AS t(id)) TO {} (FORMAT PARQUET)",
+            quote(&path),
+        ))
+        .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let query = "Data | filter id >= 9900 and (id < 9990 and k == 5) | stats { rows: count() }";
+    let direct = format!(
+        "SELECT count(*) AS rows FROM read_parquet({}) WHERE id >= 9900 AND id < 9990 AND k = 5",
+        quote(&path),
+    );
+    assert_eq!(database.run(query).unwrap(), sql_rows(&connection, &direct));
+    let plan = database.plan(query).unwrap();
+    let sql = database.sql(&plan).unwrap();
+    assert!(!sql.contains("list_transform"), "{sql}");
+    connection
+        .execute_batch("SET disabled_optimizers = 'cte_filter_pusher'")
+        .unwrap();
+    let explain: String = connection
+        .query_row(&format!("EXPLAIN (FORMAT JSON) {sql}"), [], |row| {
+            row.get(1)
+        })
+        .unwrap();
+    assert!(
+        explain.contains("READ_PARQUET") && explain.contains("\"Filters\""),
+        "{explain}"
+    );
+    assert!(
+        explain.contains("id>=9900") && explain.contains("id<9990") && explain.contains("k=5"),
+        "{explain}"
+    );
+    assert!(
+        !explain.contains("\"narrow\"") && !explain.contains("\"reading\""),
+        "{explain}"
+    );
+
+    let guarded = "Data | filter id != 0 and 1 / id > 0 | stats { rows: count() }";
+    assert_eq!(database.run(guarded).unwrap(), [json!({"rows":9999})]);
+    for query in [
+        "Data | filter 1 / id > 0 and id != 0",
+        "Data | filter k == 5 and 1 / id > 0",
+    ] {
+        let error = database.run(query).unwrap_err();
+        assert!(error.to_string().contains("division by zero"), "{error}");
+    }
+}
+
+#[test]
 fn list_and_object_literals_and_length_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

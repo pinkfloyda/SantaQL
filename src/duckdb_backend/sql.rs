@@ -273,14 +273,15 @@ impl Translator<'_> {
             } => {
                 let relation = self.relation(input, outer)?;
                 let (q, scope) = row_scope(outer, *row, &input.schema);
-                let condition = self.expr(predicate, &scope)?;
                 if self.inline_scan(input) && simple_scan_filter(predicate, *row, &input.schema) {
                     // A total predicate directly on a native scan can share its
                     // consumer's scope. WHERE already discards false and null.
+                    let condition = self.scan_condition(predicate, &scope)?;
                     return Ok(format!(
                         "(SELECT {q}.* FROM {relation} AS {q} WHERE {condition})"
                     ));
                 }
+                let condition = self.expr(predicate, &scope)?;
                 format!(
                     "SELECT {q}.* FROM {relation} AS {q} WHERE CAST(({condition}) AS BOOLEAN) IS TRUE"
                 )
@@ -380,6 +381,18 @@ impl Translator<'_> {
             Ok(outer.guarded_source(self.materialize(select)))
         } else {
             Ok(format!("({select})"))
+        }
+    }
+
+    fn scan_condition(&mut self, expr: &Expr, scope: &Scope<'_>) -> Result<String> {
+        // The caller has checked every operand. SQL AND has the same truth
+        // table, and evaluating these operands out of order cannot hide an error.
+        if let Expression::Binary(Binary::And, left, right) = &expr.node {
+            let left = self.scan_condition(left, scope)?;
+            let right = self.scan_condition(right, scope)?;
+            Ok(format!("(({left}) AND ({right}))"))
+        } else {
+            self.expr(expr, scope)
         }
     }
 
@@ -726,6 +739,9 @@ fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
         }
     };
     match &expr.node {
+        Expression::Binary(Binary::And, left, right) => {
+            simple_scan_filter(left, row, schema) && simple_scan_filter(right, row, schema)
+        }
         Expression::Binary(
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,
             left,

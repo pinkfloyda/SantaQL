@@ -1523,6 +1523,67 @@ fn csv_decimal_import_checks_original_precision() {
 }
 
 #[test]
+fn csv_infers_zero_padded_identifiers_as_strings() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Codes.csv"),
+        "\u{feff}id,zip,product,account,amount\n1,00501,00042,000000001234,1234567890123456.123456789\n2,501,42,1234,0.125\n",
+    ).unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"id":1,"zip":"00501","product":"00042","account":"000000001234","amount":1234567890123456.123456789},{"id":2,"zip":"501","product":"42","account":"1234","amount":0.125000000}]"#,
+    ).unwrap();
+    for sample in [None, Some(1)] {
+        let database = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+        let schema = &database.catalog()["Codes"];
+        assert_eq!(
+            schema
+                .iter()
+                .map(|field| format!("{:#}", field.ty))
+                .collect::<Vec<_>>(),
+            ["Integer", "String", "String", "String", "Decimal"]
+        );
+        assert_eq!(database.run("Codes | order by id").unwrap(), expected);
+    }
+}
+
+#[test]
+fn sampled_or_replaced_csv_reports_missed_padding_before_numeric_conversion() {
+    use std::fmt::Write as _;
+
+    let temp = TempDir::new();
+    let path = temp.0.join("Codes.csv");
+    let mut contents = String::from("id,zip,product\n");
+    for id in 1..=12000 {
+        writeln!(&mut contents, "{id},501,42.5").unwrap();
+    }
+    fs::write(&path, &contents).unwrap();
+    let loaded = Database::open_folder(&temp.0).unwrap();
+    contents.push_str("12001,00501,00042.5\n");
+    fs::write(&path, &contents).unwrap();
+    let sampled = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
+    for database in [&loaded, &sampled] {
+        let error = database.run("Codes { id }").unwrap_err();
+        assert!(
+            error.to_string().contains("CSV value has leading zeros"),
+            "{error}"
+        );
+    }
+
+    fs::write(
+        temp.0.join("Codes.schema.json"),
+        r#"{"zip":"String","product":"String"}"#,
+    )
+    .unwrap();
+    let declared = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
+    assert_eq!(
+        declared
+            .run("Codes | filter id == 12001 { zip, product }")
+            .unwrap(),
+        [json!({"zip":"00501", "product":"00042.5"})]
+    );
+}
+
+#[test]
 fn csv_sidecar_overrides_only_declared_columns_in_batch_and_interactive_loads() {
     let temp = TempDir::new();
     let data = temp.0.join("Measurements.csv");

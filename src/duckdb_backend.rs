@@ -44,23 +44,27 @@ enum Reader {
         stamp: Option<(u64, SystemTime)>,
         fixed: String,
         fallback: String,
+        sampled: bool,
+        inferred_numbers: BTreeSet<String>,
     },
 }
 
 impl Source {
-    fn reader(&self) -> &str {
+    fn reader(&self) -> (&str, Option<&BTreeSet<String>>) {
         match &self.reader {
-            Reader::Fixed(sql) => sql,
+            Reader::Fixed(sql) => (sql, None),
             Reader::Csv {
                 path,
                 stamp,
                 fixed,
                 fallback,
+                sampled,
+                inferred_numbers,
             } => {
                 if stamp.is_some() && csv_stamp(path) == *stamp {
-                    fixed
+                    (fixed, sampled.then_some(inferred_numbers))
                 } else {
-                    fallback
+                    (fallback, Some(inferred_numbers))
                 }
             }
         }
@@ -231,8 +235,10 @@ impl Database {
     ) -> Result<(Reader, Schema)> {
         let stamp = csv_stamp(path);
         let sample_size = sample.map_or(-1, |rows| rows as i64);
+        // DuckDB's Integer and Double inference treats zero-padded values as
+        // identifiers, while its Decimal candidate accepts them as numbers.
         let options = format!(
-            "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR']"
+            "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
         );
         let sniff = format!(
             "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
@@ -266,7 +272,9 @@ impl Database {
                 let kind = match physical.as_str() {
                     "BOOLEAN" => Kind::Boolean,
                     "BIGINT" => Kind::Integer,
-                    "DECIMAL(38,9)" | "DOUBLE" => Kind::Decimal,
+                    // Keep the raw spelling and apply SantaQL's Decimal check
+                    // during execution rather than converting it through Double.
+                    "DOUBLE" => Kind::Decimal,
                     "VARCHAR" => Kind::String,
                     _ => {
                         return error(format!(
@@ -304,22 +312,38 @@ impl Database {
                 declared_names.insert(declaration.name);
             }
         }
-        let column = |field: &Field| {
-            // Preserve the original CSV spelling for the exactness check.
-            let physical = if field.ty.kind == Kind::Decimal {
+        let inferred_numbers: BTreeSet<_> = schema
+            .iter()
+            .filter(|field| {
+                matches!(field.ty.kind, Kind::Integer | Kind::Decimal)
+                    && !declared_names.contains(&field.name)
+            })
+            .map(|field| field.name.clone())
+            .collect();
+        let column = |field: &Field, check_zeros: bool| {
+            let physical = if field.ty.kind == Kind::Decimal
+                || check_zeros && inferred_numbers.contains(&field.name)
+            {
                 "VARCHAR".into()
             } else {
                 sql::data_type(&field.ty)
             };
             format!("{}: {}", sql::string(&field.name), sql::string(&physical))
         };
-        let types = schema.iter().map(column).collect::<Vec<_>>().join(", ");
+        let sampled = sample.is_some();
+        let types = schema
+            .iter()
+            .map(|field| column(field, sampled))
+            .collect::<Vec<_>>()
+            .join(", ");
         // A loaded file can be replaced. In that case let the original reader
         // resolve the columns by name again rather than reading old positions.
         let overrides = schema
             .iter()
-            .filter(|field| field.ty.kind == Kind::Decimal || declared_names.contains(&field.name))
-            .map(column)
+            .filter(|field| {
+                declared_names.contains(&field.name) || inferred_numbers.contains(&field.name)
+            })
+            .map(|field| column(field, true))
             .collect::<Vec<_>>()
             .join(", ");
         let fallback = if overrides.is_empty() {
@@ -343,6 +367,8 @@ impl Database {
                 stamp,
                 fixed,
                 fallback,
+                sampled,
+                inferred_numbers,
             },
             schema,
         ))

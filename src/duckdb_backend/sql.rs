@@ -268,6 +268,7 @@ impl Translator<'_> {
                     .sources
                     .get(name)
                     .ok_or_else(|| Error(format!("source {name:?} is not registered")))?;
+                let (reader, inferred_numbers) = source.reader();
                 let fields = plan
                     .schema
                     .iter()
@@ -278,12 +279,19 @@ impl Translator<'_> {
                             cast(&value, &field.ty)
                         } else {
                             let path = format!("{name}.{}", field.name);
-                            self.scan_value(&value, &field.ty, source.decimal_input, &path)
+                            let converted = self.scan_value(&value, &field.ty, source.decimal_input, &path);
+                            if inferred_numbers.is_some_and(|numbers| numbers.contains(&field.name)) {
+                                // A sample or an earlier file version may have
+                                // missed padded identifiers. Check the raw text.
+                                let message = string(&format!("{path}: CSV value has leading zeros; declare this column as String in its schema sidecar"));
+                                format!("CASE WHEN regexp_matches({value}, '^[[:space:]]*[+-]?0[0-9]') THEN error({message}) ELSE {converted} END")
+                            } else {
+                                converted
+                            }
                         };
                         format!("{value} AS {column}")
                     })
                     .collect::<Vec<_>>();
-                let reader = source.reader();
                 format!("SELECT {} FROM {reader} AS q", fields.join(", "))
             }
             Relation::Named { name, input } => {

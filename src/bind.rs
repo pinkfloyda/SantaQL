@@ -499,17 +499,17 @@ impl Binder<'_> {
         fields
             .into_iter()
             .map(|field| {
-                let parser::Field::Named(name, Value::Call(function, args)) = field else {
+                let parser::Field::Named(name, Value::Call(function_name, args)) = field else {
                     return error("aggregate fields must use the form name: function(arguments)");
                 };
-                let function = match function.as_str() {
+                let function = match function_name.as_str() {
                     "count" => Aggregate::Count,
                     "sum" => Aggregate::Sum,
                     "avg" => Aggregate::Avg,
                     "min" => Aggregate::Min,
                     "max" => Aggregate::Max,
                     "collect" => Aggregate::Collect,
-                    _ => return error(format!("unknown aggregate {function:?}")),
+                    _ => return error(format!("unknown aggregate {function_name:?}")),
                 };
                 if function == Aggregate::Collect && args.len() != 1 {
                     return error("collect requires exactly one value argument");
@@ -532,6 +532,15 @@ impl Binder<'_> {
                             Kind::Decimal
                         };
                         Type::new(kind, true)
+                    }
+                    (Aggregate::Sum | Aggregate::Avg, Some(arg)) => {
+                        return error(format!(
+                            "invalid aggregate arguments: {function_name} requires a numeric argument, found {}",
+                            arg.ty
+                        ));
+                    }
+                    (Aggregate::Sum | Aggregate::Avg, None) => {
+                        return error(format!("invalid aggregate arguments: {function_name} requires one numeric argument"));
                     }
                     (Aggregate::Min | Aggregate::Max, Some(arg)) if arg.ty.ordered_scalar() => {
                         arg.ty.clone().optional()

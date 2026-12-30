@@ -1547,6 +1547,22 @@ fn csv_infers_zero_padded_identifiers_as_strings() {
 }
 
 #[test]
+fn sum_diagnostic_names_the_inferred_type_for_an_empty_csv() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Empty.csv"), "amount\n").unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let error = database
+        .plan("Empty | stats { total: sum(amount) }")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("sum requires a numeric argument, found String"),
+        "{error}"
+    );
+}
+
+#[test]
 fn sampled_or_replaced_csv_reports_missed_padding_before_numeric_conversion() {
     use std::fmt::Write as _;
 

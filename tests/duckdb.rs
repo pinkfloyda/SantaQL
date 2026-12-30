@@ -1308,6 +1308,41 @@ fn total_nested_collect_uses_an_equi_join_and_limits_parents_before_collecting()
 }
 
 #[test]
+fn ordered_collect_preserves_every_list_order_for_ten_thousand_parents() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+        "COPY (SELECT id FROM range(10000) AS h(id)) TO {} (FORMAT PARQUET, ROW_GROUP_SIZE 8192);
+         COPY (SELECT id, id % 10000 AS hotelId, id % 5 + 1 AS nights
+               FROM (SELECT i * 15485863 % 1000000 AS id FROM range(1000000) AS t(i)))
+         TO {} (FORMAT PARQUET, ROW_GROUP_SIZE 8192);
+         SET disabled_optimizers = 'cte_filter_pusher';",
+        quote(&temp.0.join("Hotel.parquet")), quote(&temp.0.join("Booking.parquet")),
+    ))
+        .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (order, direction, booking_count) in [
+        ("id", "ASC", 1_000_000),
+        ("id desc | limit 3", "DESC", 30_000),
+    ] {
+        let query = format!(
+            "Hotel [h] {{ id, bookings: collect(Booking | filter hotelId == h.id {{ id, nights }} | order by {order}) }} | order by id"
+        );
+        let sql = db.sql(&db.plan(&query).unwrap()).unwrap();
+        let check = format!(
+            "SELECT count(*) AS hotels, sum(len(bookings)) AS bookings,
+                    count(*) FILTER (WHERE ids <> list_sort(ids, '{direction}')) AS misordered
+             FROM (SELECT bookings, list_transform(bookings, lambda booking: booking.id) AS ids FROM ({sql}))"
+        );
+        assert_eq!(
+            sql_rows(&connection, &check),
+            [json!({"hotels":10000,"bookings":booking_count,"misordered":0})]
+        );
+    }
+}
+
+#[test]
 fn named_relation_collects_whole_rows_and_expands_back_into_a_bag() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

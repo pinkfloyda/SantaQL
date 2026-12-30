@@ -536,25 +536,33 @@ impl Translator<'_> {
     ) -> Result<String> {
         let relation = self.relation(input, outer)?;
         let (q, scope) = row_scope(outer, row, &input.schema);
+        let suffix = self.order_suffix(&input.schema, keys, limit, &q, &scope)?;
+        Ok(format!("SELECT {q}.* FROM {relation} AS {q}{suffix}"))
+    }
+
+    fn order_suffix(
+        &mut self,
+        schema: &[Field],
+        keys: &[OrderKey],
+        limit: Option<u64>,
+        row: &str,
+        scope: &Scope<'_>,
+    ) -> Result<String> {
         let mut ordering = Vec::new();
         for key in keys {
             let direction = if key.descending { "DESC" } else { "ASC" };
             ordering.push(format!(
                 "{} {direction} NULLS LAST",
-                self.expr(&key.expr, &scope)?
+                self.expr(&key.expr, scope)?
             ));
         }
         ordering.extend(
-            input
-                .schema
+            schema
                 .iter()
-                .map(|field| format!("{q}.{} ASC NULLS LAST", ident(&field.name))),
+                .map(|field| format!("{row}.{} ASC NULLS LAST", ident(&field.name))),
         );
         let limit = limit.map_or_else(String::new, |count| format!(" LIMIT {count}"));
-        Ok(format!(
-            "SELECT {q}.* FROM {relation} AS {q} ORDER BY {}{limit}",
-            ordering.join(", ")
-        ))
+        Ok(format!(" ORDER BY {}{limit}", ordering.join(", ")))
     }
 
     fn fields(
@@ -634,10 +642,26 @@ impl Translator<'_> {
             }
             Expression::Collect(plan) => {
                 super::validate_plan(plan, &mut Default::default())?;
-                let relation = self.relation(plan, scope)?;
-                let alias = self.local();
-                let record = row_struct(&alias, &plan.schema);
-                format!("ARRAY(SELECT {record} FROM {relation} AS {alias})")
+                if let Relation::Order {
+                    input,
+                    row,
+                    keys,
+                    limit,
+                } = &plan.node
+                {
+                    // Ordering a derived relation does not order ARRAY's
+                    // elements after DuckDB decorrelates the subquery.
+                    let relation = self.relation(input, scope)?;
+                    let (alias, scope) = row_scope(scope, *row, &input.schema);
+                    let record = row_struct(&alias, &input.schema);
+                    let suffix = self.order_suffix(&input.schema, keys, *limit, &alias, &scope)?;
+                    format!("ARRAY(SELECT {record} FROM {relation} AS {alias}{suffix})")
+                } else {
+                    let relation = self.relation(plan, scope)?;
+                    let alias = self.local();
+                    let record = row_struct(&alias, &plan.schema);
+                    format!("ARRAY(SELECT {record} FROM {relation} AS {alias})")
+                }
             }
             Expression::Unary(operator, input) => {
                 let mut value = self.expr(input, scope)?;

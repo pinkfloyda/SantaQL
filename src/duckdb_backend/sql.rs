@@ -226,14 +226,48 @@ impl Translator<'_> {
             && self.catalog.get(name) == Some(&plan.schema)
     }
 
+    fn inline_stage(&self, plan: &Plan) -> bool {
+        match &plan.node {
+            Relation::Scan(_) => self.inline_scan(plan),
+            Relation::Filter {
+                input,
+                row,
+                predicate,
+            } => self.inline_stage(input) && simple_filter(predicate, &[(*row, &input.schema)]),
+            Relation::Project { input, row, fields } => {
+                self.inline_stage(input)
+                    && fields
+                        .iter()
+                        .all(|field| direct_field(&field.expr, &[(*row, &input.schema)]))
+            }
+            Relation::Join {
+                left,
+                right,
+                left_row,
+                right_row,
+                on,
+                ..
+            } => {
+                self.inline_stage(left)
+                    && self.inline_stage(right)
+                    && simple_filter(
+                        on,
+                        &[(*left_row, &left.schema), (*right_row, &right.schema)],
+                    )
+            }
+            Relation::Limit { input, .. } => self.inline_stage(input),
+            _ => false,
+        }
+    }
+
     fn relation(&mut self, plan: &Plan, outer: &Scope<'_>) -> Result<String> {
+        let inline = self.inline_stage(plan);
         let select = match &plan.node {
             Relation::Scan(name) => {
                 let source = self
                     .sources
                     .get(name)
                     .ok_or_else(|| Error(format!("source {name:?} is not registered")))?;
-                let inline = self.inline_scan(plan);
                 let fields = plan
                     .schema
                     .iter()
@@ -250,13 +284,7 @@ impl Translator<'_> {
                     })
                     .collect::<Vec<_>>();
                 let reader = source.reader();
-                let select = format!("SELECT {} FROM {reader} AS q", fields.join(", "));
-                if inline {
-                    // No conversion can fail here. Keep the scan in the same SQL scope
-                    // as its consumer so DuckDB can prune columns and push down filters.
-                    return Ok(outer.guarded_source(format!("({select})")));
-                }
-                select
+                format!("SELECT {} FROM {reader} AS q", fields.join(", "))
             }
             Relation::Named { name, input } => {
                 if let Some(stage) = self.named.get(name) {
@@ -273,18 +301,8 @@ impl Translator<'_> {
             } => {
                 let relation = self.relation(input, outer)?;
                 let (q, scope) = row_scope(outer, *row, &input.schema);
-                if self.inline_scan(input) && simple_scan_filter(predicate, *row, &input.schema) {
-                    // A total predicate directly on a native scan can share its
-                    // consumer's scope. WHERE already discards false and null.
-                    let condition = self.scan_condition(predicate, &scope)?;
-                    return Ok(format!(
-                        "(SELECT {q}.* FROM {relation} AS {q} WHERE {condition})"
-                    ));
-                }
-                let condition = self.expr(predicate, &scope)?;
-                format!(
-                    "SELECT {q}.* FROM {relation} AS {q} WHERE CAST(({condition}) AS BOOLEAN) IS TRUE"
-                )
+                let condition = self.condition(predicate, &scope, inline)?;
+                format!("SELECT {q}.* FROM {relation} AS {q} WHERE {condition}")
             }
             Relation::Project { input, row, fields } => {
                 let relation = self.relation(input, outer)?;
@@ -309,7 +327,7 @@ impl Translator<'_> {
                 scope
                     .refs
                     .insert(*right_row, Reference::Value(format!("{r}.santa_row")));
-                let on = self.expr(on, &scope)?;
+                let on = self.condition(on, &scope, inline)?;
                 let join = if *kind == JoinKind::Left {
                     "LEFT JOIN"
                 } else {
@@ -318,7 +336,7 @@ impl Translator<'_> {
                 format!(
                     "SELECT {q}.*, {r}.santa_row AS {} FROM {left_relation} AS {q} \
                      {join} (SELECT {right_record} AS santa_row FROM {right_relation} AS source_row) AS {r} \
-                     ON CAST(({on}) AS BOOLEAN) IS TRUE",
+                     ON {on}",
                     ident(right_name),
                 )
             }
@@ -375,12 +393,32 @@ impl Translator<'_> {
                 format!("SELECT * FROM {relation} LIMIT {count}")
             }
         };
+        if inline {
+            // Leave total operators visible to DuckDB. Fallible stages keep a
+            // materialization boundary so a later filter cannot hide errors.
+            let relation = format!("({select})");
+            return Ok(if matches!(plan.node, Relation::Scan(_)) {
+                outer.guarded_source(relation)
+            } else {
+                relation
+            });
+        }
         // Correlated stages must stay inside their parent's SQL scope. Only
         // scans and document bindings are independent of the enclosing row.
         if outer.refs.is_empty() || matches!(plan.node, Relation::Scan(_)) {
             Ok(outer.guarded_source(self.materialize(select)))
         } else {
             Ok(format!("({select})"))
+        }
+    }
+
+    fn condition(&mut self, expr: &Expr, scope: &Scope<'_>, inline: bool) -> Result<String> {
+        if inline {
+            // WHERE and ON already discard false and null.
+            self.scan_condition(expr, scope)
+        } else {
+            let value = self.expr(expr, scope)?;
+            Ok(format!("CAST(({value}) AS BOOLEAN) IS TRUE"))
         }
     }
 
@@ -744,7 +782,22 @@ fn contains_kind(ty: &Type, target: &Kind) -> bool {
     }
 }
 
-fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
+fn direct_field(value: &Expr, rows: &[(Binding, &[Field])]) -> bool {
+    let Expression::Field(input, name) = &value.node else {
+        return false;
+    };
+    let Expression::Ref(id) = input.node else {
+        return false;
+    };
+    rows.iter().any(|(row, schema)| {
+        *row == id
+            && schema
+                .iter()
+                .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
+    })
+}
+
+fn simple_filter(expr: &Expr, rows: &[(Binding, &[Field])]) -> bool {
     let operand = |value: &Expr| {
         if !value.ty.ordered_scalar() && value.ty.kind != Kind::Boolean {
             return false;
@@ -756,17 +809,12 @@ fn simple_scan_filter(expr: &Expr, row: Binding, schema: &[Field]) -> bool {
                     && decimal_text_fits(text)
             }
             Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
-            Expression::Field(input, name) if matches!(input.node, Expression::Ref(id) if id == row) => {
-                schema
-                    .iter()
-                    .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
-            }
-            _ => false,
+            _ => direct_field(value, rows),
         }
     };
     match &expr.node {
         Expression::Binary(Binary::And | Binary::Or, left, right) => {
-            simple_scan_filter(left, row, schema) && simple_scan_filter(right, row, schema)
+            simple_filter(left, rows) && simple_filter(right, rows)
         }
         Expression::Binary(
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,

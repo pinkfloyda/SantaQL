@@ -1923,6 +1923,88 @@ fn parquet_boolean_filters_push_down_simple_comparisons_and_preserve_short_circu
 }
 
 #[test]
+fn parquet_filters_cross_safe_joins_and_projections_but_keep_fallible_joins() {
+    let temp = TempDir::new();
+    let data = temp.0.join("Data.parquet");
+    let keys = temp.0.join("Keys.parquet");
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(&format!(
+        "COPY (SELECT id, id % 10 AS link, md5(id::VARCHAR) AS payload FROM range(1000) AS t(id)) TO {} (FORMAT PARQUET);
+         COPY (SELECT * FROM (VALUES (5::BIGINT, 'first'), (5::BIGINT, 'second')) AS t(link, label)) TO {} (FORMAT PARQUET);",
+        quote(&data), quote(&keys),
+    )).unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    connection
+        .execute_batch("SET disabled_optimizers = 'cte_filter_pusher'")
+        .unwrap();
+
+    fn parquet_filter(nodes: &[Value], filter: &str) -> bool {
+        nodes.iter().any(|node| {
+            (node["name"]
+                .as_str()
+                .is_some_and(|name| name.trim() == "READ_PARQUET")
+                && node["extra_info"]["Filters"].to_string().contains(filter))
+                || node["children"]
+                    .as_array()
+                    .is_some_and(|children| parquet_filter(children, filter))
+        })
+    }
+
+    for (query, direct, filter) in [
+        (
+            "Data [d] | join Keys [k] on d.link == k.link | filter id == 5 { id, label: k.label }",
+            format!(
+                "SELECT d.id, k.label FROM read_parquet({}) d JOIN read_parquet({}) k USING (link) WHERE d.id=5",
+                quote(&data),
+                quote(&keys)
+            ),
+            "id=5",
+        ),
+        (
+            "Data [d] | left join Keys [k] on d.link == k.link | filter id == 6 { id, k }",
+            format!(
+                "SELECT d.id, CASE WHEN k.link IS NULL THEN NULL ELSE struct_pack(link := k.link, label := k.label) END AS k FROM read_parquet({}) d LEFT JOIN read_parquet({}) k USING (link) WHERE d.id=6",
+                quote(&data),
+                quote(&keys)
+            ),
+            "id=6",
+        ),
+        (
+            "Data { renamed: id, link } | filter renamed == 5 { renamed }",
+            format!(
+                "SELECT id AS renamed FROM read_parquet({}) WHERE id=5",
+                quote(&data)
+            ),
+            "id=5",
+        ),
+    ] {
+        assert_eq!(
+            bag(database.run(query).unwrap()),
+            bag(sql_rows(&connection, &direct))
+        );
+        let lowered = database.sql(&database.plan(query).unwrap()).unwrap();
+        let explain: String = connection
+            .query_row(&format!("EXPLAIN (FORMAT JSON) {lowered}"), [], |row| {
+                row.get(1)
+            })
+            .unwrap();
+        let plan: Vec<Value> = serde_json::from_str(&explain).unwrap();
+        assert!(
+            parquet_filter(&plan, filter) && !explain.contains("payload"),
+            "{explain}"
+        );
+    }
+
+    let unsafe_join =
+        "Data [d] | join Keys [k] on 1 / d.id > 0 and d.link == k.link | filter id == 5 { id }";
+    let error = database.run(unsafe_join).unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+    let limited = database.plan("Data | limit 5").unwrap();
+    assert_eq!(database.execute(&limited).unwrap().len(), 5);
+    assert!(!database.sql(&limited).unwrap().contains("MATERIALIZED"));
+}
+
+#[test]
 fn csv_execution_reuses_the_detected_dialect_and_schema() {
     let temp = TempDir::new();
     let path = temp.0.join("Quoted.csv");

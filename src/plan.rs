@@ -31,6 +31,7 @@ pub enum Kind {
     Null,
     Boolean,
     Integer,
+    WideInteger,
     Decimal,
     Float,
     String,
@@ -68,7 +69,19 @@ impl Type {
     }
 
     pub fn numeric(&self) -> bool {
-        matches!(self.kind, Kind::Integer | Kind::Decimal | Kind::Float)
+        matches!(
+            self.kind,
+            Kind::Integer | Kind::WideInteger | Kind::Decimal | Kind::Float
+        )
+    }
+
+    pub fn sum_result(&self) -> Self {
+        let kind = if self.kind == Kind::Integer {
+            Kind::WideInteger
+        } else {
+            self.kind.clone()
+        };
+        Self::new(kind, true)
     }
 
     pub fn ordered_scalar(&self) -> bool {
@@ -119,6 +132,7 @@ impl fmt::Display for Type {
             Kind::Null => return write!(f, "Null"),
             Kind::Boolean => write!(f, "Boolean")?,
             Kind::Integer => write!(f, "Integer")?,
+            Kind::WideInteger => write!(f, "WideInteger")?,
             Kind::Decimal => write!(f, "Decimal")?,
             Kind::Float => write!(f, "Float")?,
             Kind::String => write!(f, "String")?,

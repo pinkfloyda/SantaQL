@@ -490,7 +490,10 @@ fn statistics(fields: &[Field], aliases: &BTreeMap<String, Type>) -> Vec<Suggest
     });
     for (path, ty) in fields.chain(alias_fields) {
         if ty.numeric() {
-            options.push(suggestion(format!("sum({path})"), format!("{ty:#}")));
+            options.push(suggestion(
+                format!("sum({path})"),
+                format!("{:#}", ty.sum_result()),
+            ));
             let average = if ty.kind == Kind::Float {
                 "Float"
             } else {

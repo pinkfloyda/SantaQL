@@ -17,6 +17,7 @@ pub(super) fn data_type(ty: &Type) -> String {
         Kind::Null | Kind::String => "VARCHAR".into(),
         Kind::Boolean => "BOOLEAN".into(),
         Kind::Integer => "BIGINT".into(),
+        Kind::WideInteger => "HUGEINT".into(),
         Kind::Decimal => "DECIMAL(38,9)".into(),
         Kind::Float => "DOUBLE".into(),
         Kind::Date => "DATE".into(),
@@ -675,6 +676,9 @@ impl Translator<'_> {
                     Unary::Minus if expr.ty.kind == Kind::Integer => {
                         self.checked_integer(&format!("(-CAST({value} AS HUGEINT))"))
                     }
+                    Unary::Minus if expr.ty.kind == Kind::WideInteger => {
+                        self.checked_wide_integer("0", &value, "-")
+                    }
                     Unary::Minus => format!("(-({value}))"),
                     Unary::Not => format!("(NOT ({value}))"),
                     Unary::IsNull => format!("(({value}) IS NULL)"),
@@ -809,7 +813,13 @@ impl Translator<'_> {
                 let (l, r) = (format!("{value}.l"), format!("{value}.r"));
                 let division = match operator {
                     Div => format!("({l} / {r})"),
+                    Quotient if ty.kind == Kind::WideInteger => format!(
+                        "coalesce(TRY({l} // {r}), error('Overflow in WideInteger quotient'))"
+                    ),
                     Quotient => format!("(CAST({l} AS HUGEINT) // CAST({r} AS HUGEINT))"),
+                    Remainder if ty.kind == Kind::WideInteger => {
+                        format!("CASE WHEN {r} = -1 THEN 0::HUGEINT ELSE {l} % {r} END")
+                    }
                     Remainder => format!("(CAST({l} AS HUGEINT) % CAST({r} AS HUGEINT))"),
                     _ => unreachable!(),
                 };
@@ -835,6 +845,12 @@ impl Translator<'_> {
                 "(CAST({left} AS HUGEINT) {symbol} CAST({right} AS HUGEINT))"
             ));
         }
+        if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::WideInteger {
+            return self.checked_wide_integer(left, right, symbol);
+        }
+        if operator == Mul && ty.kind == Kind::Decimal {
+            return self.decimal_product(left, right);
+        }
         let sql = format!("(({left}) {symbol} ({right}))");
         if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::Decimal {
             cast(&sql, ty)
@@ -853,6 +869,53 @@ impl Translator<'_> {
              ELSE CAST({local} AS BIGINT) END))[1]",
             i64::MIN,
             i64::MAX,
+        )
+    }
+
+    fn checked_wide_integer(&mut self, left: &str, right: &str, operator: &str) -> String {
+        let pair = self.local();
+        format!(
+            "(list_transform([struct_pack(l := CAST({left} AS HUGEINT), r := CAST({right} AS HUGEINT))], lambda {pair}: \
+             CASE WHEN {pair}.l IS NULL OR {pair}.r IS NULL THEN NULL \
+             ELSE coalesce(TRY({pair}.l {operator} {pair}.r), error('Overflow in WideInteger arithmetic')) END))[1]"
+        )
+    }
+
+    fn decimal_product(&mut self, left: &str, right: &str) -> String {
+        let pair = self.local();
+        let (l, r) = (format!("{pair}.l"), format!("{pair}.r"));
+        let fallback = self.rescaled_decimal_product(&l, &r);
+        format!(
+            "(list_transform([struct_pack(l := CAST({left} AS DECIMAL(38,9)), r := CAST({right} AS DECIMAL(38,9)))], lambda {pair}: \
+             CASE WHEN {l} IS NULL OR {r} IS NULL THEN NULL \
+             ELSE coalesce(TRY_CAST(TRY({l} * {r}) AS DECIMAL(38,9)), {fallback}) END))[1]"
+        )
+    }
+
+    fn rescaled_decimal_product(&mut self, left: &str, right: &str) -> String {
+        let parts = self.local();
+        let product = self.local();
+        let scale = 1_000_000_000;
+        let lhs = format!("abs({parts}.l)");
+        let rhs = format!("abs({parts}.r)");
+        let (lw, rw) = (format!("({lhs} // {scale})"), format!("({rhs} // {scale})"));
+        let (lf, rf) = (format!("({lhs} % {scale})"), format!("({rhs} % {scale})"));
+        // Multiply whole and fractional parts separately. Drop the extra
+        // scale only after the fractional product has been rounded once.
+        let scaled = format!(
+            "{lw} * {rw} * {scale} + {lw} * {rf} + {rw} * {lf} + (({lf} * {rf} + 500000000) // {scale})"
+        );
+        let text = format!("CAST({product} AS VARCHAR)");
+        let padded = format!("lpad({text}, greatest(length({text}), 10)::INTEGER, '0')");
+        let sign = format!("CASE WHEN ({parts}.l < 0) <> ({parts}.r < 0) THEN '-' ELSE '' END");
+        format!(
+            "(list_transform([struct_pack(\
+                l := CAST(replace(CAST({left} AS VARCHAR), '.', '') AS HUGEINT), \
+                r := CAST(replace(CAST({right} AS VARCHAR), '.', '') AS HUGEINT))], lambda {parts}: \
+              (list_transform([TRY({scaled})], lambda {product}: \
+                CASE WHEN {product} IS NULL OR {product} > 99999999999999999999999999999999999999::HUGEINT \
+                THEN error('Overflow in Decimal multiplication') \
+                ELSE CAST(({sign}) || left({padded}, -9) || '.' || right({padded}, 9) AS DECIMAL(38,9)) END))[1]))[1]"
         )
     }
 }

@@ -776,6 +776,76 @@ fn integer_overflow_survives_filter_simplification_and_short_circuiting() {
 }
 
 #[test]
+fn decimal_products_check_overflow_at_the_result_scale() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("Numbers.csv"), "x\n100000000000.5\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let rows = db
+        .run(
+            "Numbers { product: x * x, negative: -x * x,
+        fractional: decimal('100000000000.123456789') * decimal('100000000000.987654321'),
+        boundary: decimal('99999999999999999999999999999.999999999') * 1.0,
+        rounded: decimal('99999999999999999999999999999.999999999') * -0.5,
+        missing: x * null }",
+        )
+        .unwrap();
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{
+        "product":10000000000100000000000.250000000,
+        "negative":-10000000000100000000000.250000000,
+        "fractional":10000000000111111111000.121932631,
+        "boundary":99999999999999999999999999999.999999999,
+        "rounded":-50000000000000000000000000000.000000000,
+        "missing":null
+    }]"#,
+    )
+    .unwrap();
+    assert_eq!(rows, expected);
+    let error = db
+        .run("Numbers { tooLarge: x * decimal('100000000000000000000') }")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Overflow in Decimal multiplication"),
+        "{error}"
+    );
+}
+
+#[test]
+fn integer_sums_preserve_exact_results_outside_the_signed_64_bit_range() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Numbers.csv"),
+        "n,category\n9223372036854775807,A\n1,A\n-9223372036854775808,B\n-1,B\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let query = "Numbers | group by category { total: sum(n) } | order by category";
+    let plan = db.plan(query).unwrap();
+    assert_eq!(plan.schema[1].ty.kind, santaql::plan::Kind::WideInteger);
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"category":"A","total":9223372036854775808},{"category":"B","total":-9223372036854775809}]"#,
+    ).unwrap();
+    assert_eq!(db.execute(&plan).unwrap(), expected);
+    let (json, _) = db.execute_json(&plan).unwrap();
+    assert_eq!(serde_json::from_str::<Vec<Value>>(&json).unwrap(), expected);
+
+    let query = "Numbers | filter category == 'A' | stats { total: sum(n) }
+        { above: total > 9223372036854775807, next: total + 1, half: total // 2, remainder: total % 3 }";
+    let expected: Vec<Value> = serde_json::from_str(
+        r#"[{"above":true,"next":9223372036854775809,"half":4611686018427387904,"remainder":2}]"#,
+    )
+    .unwrap();
+    assert_eq!(db.run(query).unwrap(), expected);
+    assert_eq!(
+        db.run("Numbers | filter false | stats { total: sum(n) }")
+            .unwrap(),
+        [json!({"total":null})]
+    );
+}
+
+#[test]
 fn exact_literals_null_arithmetic_and_signed_remainders_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

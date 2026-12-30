@@ -524,7 +524,7 @@ impl Binder<'_> {
                     .transpose()?;
                 let ty = match (function, &argument) {
                     (Aggregate::Count, _) => Type::new(Kind::Integer, false),
-                    (Aggregate::Sum, Some(arg)) if arg.ty.numeric() => arg.ty.clone().optional(),
+                    (Aggregate::Sum, Some(arg)) if arg.ty.numeric() => arg.ty.sum_result(),
                     (Aggregate::Avg, Some(arg)) if arg.ty.numeric() => {
                         let kind = if arg.ty.kind == Kind::Float {
                             Kind::Float
@@ -563,9 +563,13 @@ fn common_type(left: &Type, right: &Type) -> Result<Type> {
     let nullable = left.nullable || right.nullable;
     let kind = match (&left.kind, &right.kind) {
         (Kind::Null, kind) | (kind, Kind::Null) => kind.clone(),
-        (Kind::Integer, Kind::Decimal) | (Kind::Decimal, Kind::Integer) => Kind::Decimal,
-        (Kind::Integer | Kind::Decimal, Kind::Float)
-        | (Kind::Float, Kind::Integer | Kind::Decimal) => Kind::Float,
+        (Kind::Integer, Kind::WideInteger) | (Kind::WideInteger, Kind::Integer) => {
+            Kind::WideInteger
+        }
+        (Kind::Integer | Kind::WideInteger, Kind::Decimal)
+        | (Kind::Decimal, Kind::Integer | Kind::WideInteger) => Kind::Decimal,
+        (Kind::Integer | Kind::WideInteger | Kind::Decimal, Kind::Float)
+        | (Kind::Float, Kind::Integer | Kind::WideInteger | Kind::Decimal) => Kind::Float,
         (Kind::Timestamp(a), Kind::Timestamp(b)) => Kind::Timestamp(*a.max(b)),
         (Kind::Date, Kind::Timestamp(unit)) | (Kind::Timestamp(unit), Kind::Date) => {
             Kind::Timestamp(*unit)

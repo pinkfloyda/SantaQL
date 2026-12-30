@@ -14,6 +14,7 @@ use duckdb::{
     Connection,
     arrow::datatypes::{DataType, TimeUnit},
 };
+use serde::ser::{SerializeSeq, Serializer as _};
 use serde_json::Value;
 
 use crate::{
@@ -471,25 +472,59 @@ impl Database {
     }
 
     pub fn execute(&self, plan: &Plan) -> Result<Vec<Value>> {
+        let mut result = Vec::new();
+        self.for_each_json_row(plan, |text| {
+            result.push(parse_result_row(text)?);
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    /// Serialize one row at a time, buffering the final JSON until the query succeeds.
+    pub fn execute_json(&self, plan: &Plan) -> Result<(String, usize)> {
+        let mut output = Vec::new();
+        let mut serializer = serde_json::Serializer::pretty(&mut output);
+        let serialize_error = |error| Error(format!("could not serialize query result: {error}"));
+        let mut sequence = serializer.serialize_seq(None).map_err(serialize_error)?;
+        let mut count = 0;
+        self.for_each_json_row(plan, |text| {
+            sequence
+                .serialize_element(&parse_result_row(text)?)
+                .map_err(serialize_error)?;
+            count += 1;
+            Ok(())
+        })?;
+        sequence.end().map_err(serialize_error)?;
+        let text = String::from_utf8(output)
+            .map_err(|error| Error(format!("invalid UTF-8 in serialized result: {error}")))?;
+        Ok((text, count))
+    }
+
+    fn for_each_json_row(
+        &self,
+        plan: &Plan,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         let query = self.sql(plan)?;
         let object = sql::json_row("santa_result", &plan.schema);
         let query = format!("SELECT to_json({object})::VARCHAR FROM ({query}) AS santa_result");
         let mut statement = self.connection.prepare(&query).map_err(duckdb_error)?;
         let mut rows = statement.query([]).map_err(duckdb_error)?;
-        let mut result = Vec::new();
         while let Some(row) = rows.next().map_err(duckdb_error)? {
             let text: String = row.get(0).map_err(duckdb_error)?;
-            result.push(
-                serde_json::from_str(&text)
-                    .map_err(|error| Error(format!("invalid DuckDB JSON result: {error}")))?,
-            );
+            visit(&text)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     pub fn run(&self, query: &str) -> Result<Vec<Value>> {
         self.execute(&self.plan(query)?)
     }
+}
+
+fn parse_result_row(text: &str) -> Result<Value> {
+    serde_json::from_str(text)
+        .map_err(|error| Error(format!("invalid DuckDB JSON result: {error}")))
 }
 
 #[derive(Clone, Copy)]

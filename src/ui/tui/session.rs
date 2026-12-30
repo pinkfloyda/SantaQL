@@ -166,11 +166,11 @@ impl Session {
 
     fn query(&self, draft: &str) -> Result<QueryResults> {
         let started = Instant::now();
-        let rows = self.database.run(draft)?;
-        let json = serde_json::to_string_pretty(&rows).map_err(|error| Error(error.to_string()))?;
+        let plan = self.database.plan(draft)?;
+        let (json, rows) = self.database.execute_json(&plan)?;
         Ok(QueryResults {
             json,
-            rows: rows.len(),
+            rows,
             elapsed: started.elapsed(),
         })
     }

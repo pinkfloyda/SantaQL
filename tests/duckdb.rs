@@ -1247,7 +1247,14 @@ fn total_nested_collect_uses_an_equi_join_and_limits_parents_before_collecting()
         quote(&bookings), quote(&hotels),
     );
     assert_eq!(db.run(query).unwrap(), sql_rows(&connection, &direct));
-    let lowered = db.sql(&db.plan(query).unwrap()).unwrap();
+    let plan = db.plan(query).unwrap();
+    let (json, count) = db.execute_json(&plan).unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(
+        json,
+        serde_json::to_string_pretty(&db.execute(&plan).unwrap()).unwrap()
+    );
+    let lowered = db.sql(&plan).unwrap();
     let explain: String = connection
         .query_row(&format!("EXPLAIN (FORMAT JSON) {lowered}"), [], |row| {
             row.get(1)
@@ -1281,6 +1288,13 @@ fn total_nested_collect_uses_an_equi_join_and_limits_parents_before_collecting()
         { ratio: 1 / nights }) } | limit 1";
     let error = db.run(fallible).unwrap_err();
     assert!(error.to_string().contains("division by zero"), "{error}");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_santaql"))
+        .arg(&temp.0)
+        .args(["-q", fallible])
+        .output()
+        .unwrap();
+    assert!(!cli.status.success());
+    assert!(cli.stdout.is_empty(), "failed query wrote partial JSON");
     fs::write(
         temp.0.join("Invalid.csv"),
         "hotelId,amount\n999,0.30000000000000004\n",

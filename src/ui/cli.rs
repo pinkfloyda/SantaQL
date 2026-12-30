@@ -144,11 +144,8 @@ pub(super) fn run() -> Result<()> {
     let plan = database.plan(&query)?;
     match output {
         Output::Rows => {
-            let rows = database.execute(&plan)?;
-            write_terminal_output(GREEN, |out| {
-                serde_json::to_writer_pretty(&mut *out, &rows).map_err(io::Error::other)?;
-                writeln!(out)
-            })?;
+            let (json, _) = database.execute_json(&plan)?;
+            write_terminal_output(GREEN, |out| writeln!(out, "{json}"))?;
         }
         Output::Plan => write_terminal_output(BLUE, |out| write!(out, "{plan:#}"))?,
         Output::Sql => println!("{}", database.sql_script(&plan)?),

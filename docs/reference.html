@@ -372,6 +372,7 @@ Confirmed { id, nights } | order by id</code></pre><p>Output</p><pre><code>[
 <section id="nested">
 <h2>Put query results inside a field</h2>
 <p>In a value expression, <code>collect(query)</code> evaluates a Bag query and yields a List of records. The inner query starts with a relation name. Its fields resolve to the inner row, and explicit aliases can refer to enclosing values. No matches yield <code>[]</code>. Use a final <code>order by</code> in the inner query when the List needs an order. Use <code>[0]</code> to read one element, with null for an empty List.</p>
+<p>To collect matches for the first five parents by ID, order and limit the parent relation before projecting the nested List. In source builds, DuckDB can group matches for simple correlated comparisons, and an unordered parent limit can run before a projection when every expression in it is safe to skip.</p>
 <div class="example"><h3>Place confirmed bookings under each room</h3><p>Input · Two Hotels from JSON and three Bookings from CSV. Only B1 and B3 match a confirmed Harbor Hotel queen stay.</p><pre><code data-query>Hotel [h] {
     name,
     rooms [r] {

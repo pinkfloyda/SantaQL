@@ -130,25 +130,26 @@ impl Scope<'_> {
     }
 }
 
+fn contains_collect(expr: &Expr) -> bool {
+    use Expression::*;
+    match &expr.node {
+        Collect(_) => true,
+        Ref(_) | Literal(_) => false,
+        Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Convert(e) => {
+            contains_collect(e)
+        }
+        Binary(_, l, r) => contains_collect(l) || contains_collect(r),
+        Object(fields) => fields.iter().any(|f| contains_collect(&f.expr)),
+        List(items) => items.iter().any(contains_collect),
+        Map { input, body, .. } | Construct { input, body, .. } => {
+            contains_collect(input) || contains_collect(body)
+        }
+    }
+}
+
 // DuckDB lambdas cannot contain subqueries or capture columns across query
 // levels. In these cases bind values in a SQL subquery instead.
 fn needs_subquery(expr: &Expr, scope: &Scope<'_>) -> bool {
-    fn contains_collect(expr: &Expr) -> bool {
-        use Expression::*;
-        match &expr.node {
-            Collect(_) => true,
-            Ref(_) | Literal(_) => false,
-            Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Convert(e) => {
-                contains_collect(e)
-            }
-            Binary(_, l, r) => contains_collect(l) || contains_collect(r),
-            Object(fields) => fields.iter().any(|f| contains_collect(&f.expr)),
-            List(items) => items.iter().any(contains_collect),
-            Map { input, body, .. } | Construct { input, body, .. } => {
-                contains_collect(input) || contains_collect(body)
-            }
-        }
-    }
     scope.nested || contains_collect(expr)
 }
 
@@ -226,19 +227,22 @@ impl Translator<'_> {
             && self.catalog.get(name) == Some(&plan.schema)
     }
 
-    fn inline_stage(&self, plan: &Plan) -> bool {
+    fn inline_stage(&self, plan: &Plan, outer: &Scope<'_>) -> bool {
         match &plan.node {
             Relation::Scan(_) => self.inline_scan(plan),
             Relation::Filter {
                 input,
                 row,
                 predicate,
-            } => self.inline_stage(input) && simple_filter(predicate, &[(*row, &input.schema)]),
+            } => {
+                self.inline_stage(input, outer)
+                    && simple_filter(predicate, &[(*row, &input.schema)], outer)
+            }
             Relation::Project { input, row, fields } => {
-                self.inline_stage(input)
+                self.inline_stage(input, outer)
                     && fields
                         .iter()
-                        .all(|field| direct_field(&field.expr, &[(*row, &input.schema)]))
+                        .all(|field| direct_field(&field.expr, &[(*row, &input.schema)], outer))
             }
             Relation::Join {
                 left,
@@ -248,20 +252,31 @@ impl Translator<'_> {
                 on,
                 ..
             } => {
-                self.inline_stage(left)
-                    && self.inline_stage(right)
+                self.inline_stage(left, outer)
+                    && self.inline_stage(right, outer)
                     && simple_filter(
                         on,
                         &[(*left_row, &left.schema), (*right_row, &right.schema)],
+                        outer,
                     )
             }
-            Relation::Limit { input, .. } => self.inline_stage(input),
+            Relation::Order {
+                input, row, keys, ..
+            } => {
+                !outer.refs.is_empty()
+                    && self.inline_stage(input, outer)
+                    && keys.iter().all(|key| {
+                        (key.expr.ty.ordered_scalar() || key.expr.ty.kind == Kind::Boolean)
+                            && direct_field(&key.expr, &[(*row, &input.schema)], outer)
+                    })
+            }
+            Relation::Limit { input, .. } => self.inline_stage(input, outer),
             _ => false,
         }
     }
 
     fn relation(&mut self, plan: &Plan, outer: &Scope<'_>) -> Result<String> {
-        let inline = self.inline_stage(plan);
+        let inline = self.inline_stage(plan, outer);
         let select = match &plan.node {
             Relation::Scan(name) => {
                 let source = self
@@ -309,7 +324,13 @@ impl Translator<'_> {
             } => {
                 let relation = self.relation(input, outer)?;
                 let (q, scope) = row_scope(outer, *row, &input.schema);
-                let condition = self.condition(predicate, &scope, inline)?;
+                // Expose total correlated scan predicates to DuckDB's join
+                // optimizer. Fallible scans still have a materialized input.
+                let direct = inline
+                    || (!outer.refs.is_empty()
+                        && matches!(input.node, Relation::Scan(_))
+                        && simple_filter(predicate, &[(*row, &input.schema)], outer));
+                let condition = self.condition(predicate, &scope, direct)?;
                 format!("SELECT {q}.* FROM {relation} AS {q} WHERE {condition}")
             }
             Relation::Project { input, row, fields } => {
@@ -397,6 +418,28 @@ impl Translator<'_> {
                 limit,
             } => self.order(input, *row, keys, *limit, outer)?,
             Relation::Limit { input, count } => {
+                if let Relation::Project {
+                    input: parent,
+                    row,
+                    fields,
+                } = &input.node
+                    && self.inline_stage(parent, outer)
+                    && fields.iter().any(|field| contains_collect(&field.expr))
+                {
+                    let (q, scope) = row_scope(outer, *row, &parent.schema);
+                    if fields
+                        .iter()
+                        .all(|field| self.total_limit_value(&field.expr, &scope))
+                    {
+                        let parent = self.relation(parent, outer)?;
+                        let fields = self.fields(fields, &scope, " AS ")?;
+                        // Limit the parent Bag before evaluating its total
+                        // projections. An outer Order uses its own lowering.
+                        return Ok(format!(
+                            "(SELECT {fields} FROM (SELECT * FROM {parent} LIMIT {count}) AS {q})"
+                        ));
+                    }
+                }
                 let relation = self.relation(input, outer)?;
                 format!("SELECT * FROM {relation} LIMIT {count}")
             }
@@ -417,6 +460,14 @@ impl Translator<'_> {
             Ok(outer.guarded_source(self.materialize(select)))
         } else {
             Ok(format!("({select})"))
+        }
+    }
+
+    fn total_limit_value(&self, expr: &Expr, scope: &Scope<'_>) -> bool {
+        match &expr.node {
+            Expression::Collect(plan) => self.inline_stage(plan, scope),
+            Expression::Index(input, _) => self.total_limit_value(input, scope),
+            _ => direct_field(expr, &[], scope),
         }
     }
 
@@ -790,22 +841,33 @@ fn contains_kind(ty: &Type, target: &Kind) -> bool {
     }
 }
 
-fn direct_field(value: &Expr, rows: &[(Binding, &[Field])]) -> bool {
+fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -> bool {
     let Expression::Field(input, name) = &value.node else {
         return false;
     };
     let Expression::Ref(id) = input.node else {
         return false;
     };
-    rows.iter().any(|(row, schema)| {
-        *row == id
-            && schema
-                .iter()
-                .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
+    let schema = rows
+        .iter()
+        .find(|(row, _)| *row == id)
+        .map(|(_, schema)| *schema)
+        .or_else(|| match outer.refs.get(&id) {
+            Some(Reference::Row(_, schema)) => Some(*schema),
+            Some(Reference::Value(_)) => match &input.ty.kind {
+                Kind::Object(fields) => Some(fields.as_slice()),
+                _ => None,
+            },
+            None => None,
+        });
+    schema.is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
     })
 }
 
-fn simple_filter(expr: &Expr, rows: &[(Binding, &[Field])]) -> bool {
+fn simple_filter(expr: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -> bool {
     let operand = |value: &Expr| {
         if !value.ty.ordered_scalar() && value.ty.kind != Kind::Boolean {
             return false;
@@ -817,12 +879,12 @@ fn simple_filter(expr: &Expr, rows: &[(Binding, &[Field])]) -> bool {
                     && decimal_text_fits(text)
             }
             Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
-            _ => direct_field(value, rows),
+            _ => direct_field(value, rows, outer),
         }
     };
     match &expr.node {
         Expression::Binary(Binary::And | Binary::Or, left, right) => {
-            simple_filter(left, rows) && simple_filter(right, rows)
+            simple_filter(left, rows, outer) && simple_filter(right, rows, outer)
         }
         Expression::Binary(
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,

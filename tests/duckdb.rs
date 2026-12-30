@@ -1224,6 +1224,76 @@ fn nested_queries_respect_skipped_branches_and_null_receivers() {
 }
 
 #[test]
+fn total_nested_collect_uses_an_equi_join_and_limits_parents_before_collecting() {
+    let temp = TempDir::new();
+    let hotels = temp.0.join("Hotel.parquet");
+    let bookings = temp.0.join("Booking.parquet");
+    let connection = Connection::open_in_memory().unwrap();
+    connection.execute_batch(&format!(
+        "COPY (SELECT * FROM (VALUES (11,1), (12,1), (21,2), (31,NULL), (41,4)) AS h(rowId, hotelId)) TO {} (FORMAT PARQUET);
+         COPY (SELECT * FROM (VALUES (1,2,2,true), (1,1,4,true), (1,1,4,true), (1,3,0,false),
+               (2,6,0,true), (NULL,4,0,true)) AS b(hotelId, bookingId, nights, confirmed)) TO {} (FORMAT PARQUET);",
+        quote(&hotels), quote(&bookings),
+    )).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let query =
+        "Hotel [h] { rowId, stays: collect(Booking | filter hotelId == h.hotelId and confirmed
+        { bookingId, nights } | order by bookingId) } | order by rowId";
+    let direct = format!(
+        "WITH grouped AS (SELECT hotelId, list(struct_pack(bookingId := bookingId, nights := nights)
+             ORDER BY bookingId, nights) AS stays FROM read_parquet({}) WHERE confirmed GROUP BY hotelId)
+         SELECT h.rowId, coalesce(g.stays, []) AS stays FROM read_parquet({}) h
+         LEFT JOIN grouped g ON h.hotelId=g.hotelId ORDER BY h.rowId",
+        quote(&bookings), quote(&hotels),
+    );
+    assert_eq!(db.run(query).unwrap(), sql_rows(&connection, &direct));
+    let lowered = db.sql(&db.plan(query).unwrap()).unwrap();
+    let explain: String = connection
+        .query_row(&format!("EXPLAIN (FORMAT JSON) {lowered}"), [], |row| {
+            row.get(1)
+        })
+        .unwrap();
+    assert!(
+        explain.contains("GROUP_BY") && !explain.contains("BLOCKWISE_NL_JOIN"),
+        "{explain}"
+    );
+
+    let limited =
+        "Hotel [h] { rowId, first: collect(Booking | filter hotelId == h.hotelId and confirmed
+        { bookingId } | order by bookingId | limit 1)[0] } | limit 1";
+    let plan = db.plan(limited).unwrap();
+    let sql = db.sql(&plan).unwrap();
+    assert!(sql.contains("LIMIT 1) AS santa_row_0"), "{sql}");
+    let rows = db.execute(&plan).unwrap();
+    assert_eq!(rows.len(), 1);
+    let expected = match rows[0]["rowId"].as_i64().unwrap() {
+        11 | 12 => json!({"bookingId":1}),
+        21 => json!({"bookingId":6}),
+        31 | 41 => Value::Null,
+        row => panic!("unexpected hotel {row}"),
+    };
+    assert_eq!(rows[0]["first"], expected);
+
+    // The second hotel has a matching zero-night booking. A trailing limit
+    // must still evaluate the earlier fallible projection.
+    let fallible =
+        "Hotel [h] { rowId, stays: collect(Booking | filter hotelId == h.hotelId and confirmed
+        { ratio: 1 / nights }) } | limit 1";
+    let error = db.run(fallible).unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+    fs::write(
+        temp.0.join("Invalid.csv"),
+        "hotelId,amount\n999,0.30000000000000004\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let error = db
+        .run("Hotel [h] { stays: collect(Invalid | filter hotelId == h.hotelId { hotelId }) }")
+        .unwrap_err();
+    assert!(error.to_string().contains("without loss"), "{error}");
+}
+
+#[test]
 fn named_relation_collects_whole_rows_and_expands_back_into_a_bag() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

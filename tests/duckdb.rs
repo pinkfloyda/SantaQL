@@ -730,6 +730,52 @@ fn guarded_division_and_three_valued_booleans_match_direct_sql() {
 }
 
 #[test]
+fn integer_overflow_survives_filter_simplification_and_short_circuiting() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Csv.csv"),
+        "id,k\n5,5\n9223372036854775807,0\n-9223372036854775808,0\n,6\n",
+    )
+    .unwrap();
+    let path = temp.0.join("Parquet.parquet");
+    Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES (5::BIGINT, 5), (9223372036854775807::BIGINT, 0),
+            (CAST('-9223372036854775808' AS BIGINT), 0), (NULL, 6)) AS t(id, k))
+         TO {} (FORMAT PARQUET)",
+            quote(&path),
+        ))
+        .unwrap();
+
+    let database = Database::open_folder(&temp.0).unwrap();
+    for relation in ["Csv", "Parquet"] {
+        for comparison in ["id + 1 == 6", "id - 1 == 4", "id * 2 == 10", "-id == -5"] {
+            let error = database
+                .run(&format!(
+                    "{relation} | filter {comparison} and k == 5 {{ id }}"
+                ))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("Overflow in Integer arithmetic"),
+                "{relation}: {comparison}: {error}"
+            );
+            let guarded = database
+                .run(&format!(
+                    "{relation} | filter k == 5 and {comparison} {{ id }}"
+                ))
+                .unwrap();
+            assert_eq!(guarded, [json!({"id":5})]);
+        }
+        let nullable = database.run(&format!("{relation} | filter k == 6 {{ add: id + 1, sub: id - 1, mul: id * 2, negated: -id }}")).unwrap();
+        assert_eq!(
+            nullable,
+            [json!({"add":null,"sub":null,"mul":null,"negated":null})]
+        );
+    }
+}
+
+#[test]
 fn exact_literals_null_arithmetic_and_signed_remainders_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

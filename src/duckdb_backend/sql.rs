@@ -551,6 +551,9 @@ impl Translator<'_> {
                 }
                 match operator {
                     Unary::Plus => value,
+                    Unary::Minus if expr.ty.kind == Kind::Integer => {
+                        self.checked_integer(&format!("(-CAST({value} AS HUGEINT))"))
+                    }
                     Unary::Minus => format!("(-({value}))"),
                     Unary::Not => format!("(NOT ({value}))"),
                     Unary::IsNull => format!("(({value}) IS NULL)"),
@@ -706,12 +709,30 @@ impl Translator<'_> {
             Gt => ">",
             Ge => ">=",
         };
+        if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::Integer {
+            return self.checked_integer(&format!(
+                "(CAST({left} AS HUGEINT) {symbol} CAST({right} AS HUGEINT))"
+            ));
+        }
         let sql = format!("(({left}) {symbol} ({right}))");
         if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::Decimal {
             cast(&sql, ty)
         } else {
             sql
         }
+    }
+
+    fn checked_integer(&mut self, wide: &str) -> String {
+        let local = self.local();
+        // DuckDB can algebraically simplify a comparison containing integer
+        // arithmetic. Make overflow an explicit error before comparing the result.
+        format!(
+            "(list_transform([{wide}], lambda {local}: \
+             CASE WHEN {local} < {} OR {local} > {} THEN error('Overflow in Integer arithmetic') \
+             ELSE CAST({local} AS BIGINT) END))[1]",
+            i64::MIN,
+            i64::MAX,
+        )
     }
 }
 

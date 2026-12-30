@@ -249,7 +249,7 @@ impl Translator<'_> {
                         format!("{value} AS {column}")
                     })
                     .collect::<Vec<_>>();
-                let reader = &source.reader;
+                let reader = source.reader();
                 let select = format!("SELECT {} FROM {reader} AS q", fields.join(", "));
                 if inline {
                     // No conversion can fail here. Keep the scan in the same SQL scope

@@ -418,6 +418,7 @@ Confirmed { id, nights } | order by id</code></pre><p>Output</p><pre><code>[
 <section id="inputs">
 <h2>Input files and schemas</h2>
 <p>The CLI scans one local folder. Recognized extensions are <code>.csv</code>, <code>.json</code>, <code>.jsonl</code>, <code>.ndjson</code>, <code>.parquet</code>, and <code>.pq</code>. A CSV uses a header row. JSON accepts records, arrays of records, and newline-delimited records. Parquet accepts supported scalar, Struct, and List columns. Filenames must have unique stems. Hidden files and schema companions are skipped as relation sources.</p>
+<p>Batch queries normally infer CSV and JSON schemas from the full source. In source builds, use <code>--sample-size 2048</code> to sample during inference. For example, <code>santaql ./data --sample-size 2048 -q 'Events { id }'</code> still queries the complete input. A sample can miss fields or type changes found later in the file. A JSON schema sidecar supplies the schema directly, and Parquet uses its file metadata.</p>
 <p>Decimal supports up to 29 digits before the decimal point and nine after it. CSV and Parquet columns mapped to Decimal report an error when a value cannot be converted without loss.</p>
 <h3 id="csv-column-types">CSV column types in source builds</h3>
 <p>To read the <code>reading</code> column in <code>Measurements.csv</code> as Float, put <code>Measurements.schema.json</code> beside it with the following contents. SantaQL matches the column name to its CSV header and infers the types of any columns omitted from the sidecar.</p>

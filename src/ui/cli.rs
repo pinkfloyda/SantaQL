@@ -18,6 +18,7 @@ A file stem is the relation name. Reads CSV, JSON, JSONL, and Parquet.
 Use - as QUERY_FILE to read from standard input. Results are a JSON array.
 Use --plan to print the logical plan and result schema.
 Use --scan to print the schemas of the relations in the data directory.
+Use --sample-size ROWS to sample input when inferring CSV and JSON schemas.
 Set NO_COLOR=1 to disable terminal colors.
 ";
 
@@ -43,6 +44,7 @@ pub(super) fn run() -> Result<()> {
     let mut paths = Vec::new();
     let mut output = Output::Rows;
     let mut input = None;
+    let mut sample = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--help" | "-h" => {
@@ -62,6 +64,14 @@ pub(super) fn run() -> Result<()> {
                     Some(PathBuf::from(args.next().ok_or_else(|| {
                         Error("missing directory after --data".into())
                     })?));
+            }
+            "--sample-size" => {
+                let rows = args
+                    .next()
+                    .ok_or_else(|| Error("missing row count after --sample-size".into()))?;
+                sample = Some(rows.parse().map_err(|_| {
+                    Error("--sample-size requires a positive integer row count".into())
+                })?);
             }
             "--plan" | "--sql" | "--scan" => {
                 if !matches!(output, Output::Rows) {
@@ -97,7 +107,7 @@ pub(super) fn run() -> Result<()> {
                 ));
             }
         };
-        let database = Database::open_folder(folder)?;
+        let database = Database::open_folder_with_sample(folder, sample)?;
         return write_terminal_output(BLUE, |out| write_catalog(out, database.catalog()));
     }
     let input = match (input, paths.as_slice()) {
@@ -130,7 +140,8 @@ pub(super) fn run() -> Result<()> {
         Input::File(path) => fs::read_to_string(&path)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?,
     };
-    let database = Database::open_folder(data.unwrap_or_else(|| PathBuf::from(".")))?;
+    let database =
+        Database::open_folder_with_sample(data.unwrap_or_else(|| PathBuf::from(".")), sample)?;
     let plan = database.plan(&query)?;
     match output {
         Output::Rows => {

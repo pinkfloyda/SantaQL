@@ -1923,6 +1923,78 @@ fn parquet_boolean_filters_push_down_simple_comparisons_and_preserve_short_circu
 }
 
 #[test]
+fn csv_execution_reuses_the_detected_dialect_and_schema() {
+    let temp = TempDir::new();
+    let path = temp.0.join("Quoted.csv");
+    fs::write(
+        &path,
+        b"id;display name\r\n1;\"x;y\"\r\n2;O'Brien\r\n3;\"a\"\"b\"\r\n",
+    )
+    .unwrap();
+    let database = Database::open_folder(&temp.0).unwrap();
+    let query = "Quoted | order by id";
+    let direct = format!(
+        "SELECT * FROM read_csv_auto({}, header = true) ORDER BY id",
+        quote(&path)
+    );
+    assert_eq!(
+        database.run(query).unwrap(),
+        sql_rows(&Connection::open_in_memory().unwrap(), &direct)
+    );
+    let sql = database.sql(&database.plan(query).unwrap()).unwrap();
+    assert!(
+        sql.contains("read_csv(") && sql.contains("auto_detect = false"),
+        "{sql}"
+    );
+
+    fs::write(&path, b"display name;id\r\nchanged;42\r\n").unwrap();
+    assert_eq!(
+        database.run(query).unwrap(),
+        [json!({"id":42,"display name":"changed"})]
+    );
+    let sql = database.sql(&database.plan(query).unwrap()).unwrap();
+    assert!(sql.contains("read_csv_auto("), "{sql}");
+}
+
+#[test]
+fn cli_schema_sampling_limits_inference_without_limiting_query_rows() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("Rows.jsonl"),
+        "{\"id\":1}\n{\"id\":2,\"lateField\":true}\n",
+    )
+    .unwrap();
+    fs::write(temp.0.join("Numbers.csv"), "quantity\n1\n2\n3\n").unwrap();
+    let run = |options: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&["--scan"]).contains("lateField"));
+    assert!(!run(&["--sample-size", "1", "--scan"]).contains("lateField"));
+    for (query, expected) in [
+        ("Rows { id } | order by id", json!([{"id":1},{"id":2}])),
+        (
+            "Numbers | stats { total: sum(quantity) }",
+            json!([{"total":6}]),
+        ),
+    ] {
+        let result: Value =
+            serde_json::from_str(&run(&["--sample-size", "1", "-q", query])).unwrap();
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
 fn list_and_object_literals_and_length_match_direct_sql() {
     let database = Database::open_folder(examples()).unwrap();
     let source = format!("read_csv_auto({})", quote(&examples().join("Product.csv")));

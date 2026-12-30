@@ -262,7 +262,7 @@ mod tests {
                 .database
                 .sql(&plan)
                 .unwrap()
-                .contains("sample_size = 2048")
+                .contains("auto_detect = false")
         );
         let rows: serde_json::Value =
             serde_json::from_str(&session.query(query).unwrap().json).unwrap();

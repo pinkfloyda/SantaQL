@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use duckdb::{
@@ -31,9 +32,44 @@ pub struct Database {
 }
 
 struct Source {
-    reader: String,
+    reader: Reader,
     decimal_input: DecimalInput,
     inline_scan: bool,
+}
+
+enum Reader {
+    Fixed(String),
+    Csv {
+        path: PathBuf,
+        stamp: Option<(u64, SystemTime)>,
+        fixed: String,
+        fallback: String,
+    },
+}
+
+impl Source {
+    fn reader(&self) -> &str {
+        match &self.reader {
+            Reader::Fixed(sql) => sql,
+            Reader::Csv {
+                path,
+                stamp,
+                fixed,
+                fallback,
+            } => {
+                if stamp.is_some() && csv_stamp(path) == *stamp {
+                    fixed
+                } else {
+                    fallback
+                }
+            }
+        }
+    }
+}
+
+fn csv_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +96,15 @@ impl Database {
     }
 
     pub fn open_folder(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_folder_with_sample(path, None)
+    }
+
+    /// Infer CSV and JSON schemas from a sample when a row count is supplied.
+    /// Queries still read the full source, and Parquet always uses metadata.
+    pub fn open_folder_with_sample(path: impl AsRef<Path>, sample: Option<usize>) -> Result<Self> {
+        if sample.is_some_and(|rows| rows == 0 || i64::try_from(rows).is_err()) {
+            return error("schema sample size must be a positive signed 64-bit row count");
+        }
         let path = path.as_ref();
         let mut database = Self::new()?;
         let mut paths = fs::read_dir(path)
@@ -85,7 +130,7 @@ impl Database {
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| Error(format!("file name must be valid UTF-8: {}", path.display())))?
                 .to_owned();
-            database.register(&name, &path, format, None)?;
+            database.register(&name, &path, format, sample)?;
         }
         Ok(database)
     }
@@ -136,9 +181,14 @@ impl Database {
             Format::Parquet => {
                 let reader = format!("read_parquet({filename})");
                 let (schema, inline_scan) = self
-                    .inspect(&reader, DecimalInput::Native)
+                    .inspect_parquet(&reader)
                     .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-                (reader, schema, DecimalInput::Native, inline_scan)
+                (
+                    Reader::Fixed(reader),
+                    schema,
+                    DecimalInput::Native,
+                    inline_scan,
+                )
             }
             Format::Json => {
                 let schema = json_schema::read(&path, sample)?;
@@ -157,7 +207,7 @@ impl Database {
                     "read_json({filename}, columns = {{{}}}, records = true)",
                     columns.join(", ")
                 );
-                (source, schema, DecimalInput::Declared, false)
+                (Reader::Fixed(source), schema, DecimalInput::Declared, false)
             }
         };
         validate_schema(&schema)?;
@@ -178,18 +228,59 @@ impl Database {
         path: &Path,
         filename: &str,
         sample: Option<usize>,
-    ) -> Result<(String, Schema)> {
+    ) -> Result<(Reader, Schema)> {
+        let stamp = csv_stamp(path);
         let sample_size = sample.map_or(-1, |rows| rows as i64);
         let options = format!(
             "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DECIMAL(38,9)', 'DOUBLE', 'VARCHAR']"
         );
-        let reader = format!("read_csv_auto({options})");
-        let (mut schema, _) = self
-            .inspect(&reader, DecimalInput::Text)
+        let sniff = format!(
+            "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
+             to_json(list_transform(Columns, lambda col: [col.name, col.type]))::VARCHAR \
+             FROM sniff_csv({options})"
+        );
+        let (delimiter, quote, escape, newline, comment, skip, columns) = self
+            .connection
+            .query_row(&sniff, [], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(duckdb_error)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+        let detected: Vec<[String; 2]> = serde_json::from_str(&columns).map_err(|error| {
+            Error(format!(
+                "{}: invalid detected CSV columns: {error}",
+                path.display()
+            ))
+        })?;
+        let mut schema = detected
+            .into_iter()
+            .map(|[name, physical]| {
+                let kind = match physical.as_str() {
+                    "BOOLEAN" => Kind::Boolean,
+                    "BIGINT" => Kind::Integer,
+                    "DECIMAL(38,9)" | "DOUBLE" => Kind::Decimal,
+                    "VARCHAR" => Kind::String,
+                    _ => {
+                        return error(format!(
+                            "{}: unsupported detected CSV type {physical} for {name:?}",
+                            path.display()
+                        ));
+                    }
+                };
+                Ok(Field::new(name, Type::new(kind, true)))
+            })
+            .collect::<Result<Schema>>()?;
 
         let sidecar = path.with_extension("schema.json");
-        let mut overrides = BTreeMap::new();
+        let mut declared_names = BTreeSet::new();
         if let Some(declarations) = json_schema::read_sidecar(&sidecar)? {
             for declaration in declarations {
                 if matches!(declaration.ty.kind, Kind::Object(_) | Kind::List(_)) {
@@ -209,32 +300,55 @@ impl Database {
                             declaration.name
                         ))
                     })?;
-                overrides.insert(declaration.name, sql::data_type(&declaration.ty));
                 field.ty = declaration.ty;
+                declared_names.insert(declaration.name);
             }
         }
-        for field in &schema {
-            if field.ty.kind == Kind::Decimal {
-                // Preserve the original CSV spelling for the exactness check.
-                overrides.insert(field.name.clone(), "VARCHAR".into());
-            }
-        }
-        let reader = if overrides.is_empty() {
-            reader
-        } else {
-            let types = overrides
-                .iter()
-                .map(|(name, data_type)| {
-                    format!("{}: {}", sql::string(name), sql::string(data_type))
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("read_csv_auto({options}, types = {{{types}}})")
+        let column = |field: &Field| {
+            // Preserve the original CSV spelling for the exactness check.
+            let physical = if field.ty.kind == Kind::Decimal {
+                "VARCHAR".into()
+            } else {
+                sql::data_type(&field.ty)
+            };
+            format!("{}: {}", sql::string(&field.name), sql::string(&physical))
         };
-        Ok((reader, schema))
+        let types = schema.iter().map(column).collect::<Vec<_>>().join(", ");
+        // A loaded file can be replaced. In that case let the original reader
+        // resolve the columns by name again rather than reading old positions.
+        let overrides = schema
+            .iter()
+            .filter(|field| field.ty.kind == Kind::Decimal || declared_names.contains(&field.name))
+            .map(column)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let fallback = if overrides.is_empty() {
+            format!("read_csv_auto({options})")
+        } else {
+            format!("read_csv_auto({options}, types = {{{overrides}}})")
+        };
+        let option = |value: &str| sql::string(if value == "(empty)" { "" } else { value });
+        let fixed = format!(
+            "read_csv({filename}, auto_detect = false, header = true, delim = {}, quote = {}, \
+             escape = {}, new_line = {}, comment = {}, skip = {skip}, columns = {{{types}}})",
+            option(&delimiter),
+            option(&quote),
+            option(&escape),
+            option(&newline),
+            option(&comment),
+        );
+        Ok((
+            Reader::Csv {
+                path: path.to_owned(),
+                stamp,
+                fixed,
+                fallback,
+            },
+            schema,
+        ))
     }
 
-    fn inspect(&self, source: &str, input: DecimalInput) -> Result<(Schema, bool)> {
+    fn inspect_parquet(&self, source: &str) -> Result<(Schema, bool)> {
         let mut statement = self
             .connection
             .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
@@ -244,7 +358,7 @@ impl Database {
         let fields = physical.fields();
         let schema = fields
             .iter()
-            .map(|field| arrow_field(field, input))
+            .map(|field| arrow_field(field))
             .collect::<Result<_>>()?;
         let inline_scan = fields
             .iter()
@@ -348,21 +462,20 @@ fn literal_glob(path: &str) -> String {
     output
 }
 
-fn arrow_field(field: &duckdb::arrow::datatypes::Field, input: DecimalInput) -> Result<Field> {
+fn arrow_field(field: &duckdb::arrow::datatypes::Field) -> Result<Field> {
     Ok(Field::new(
         field.name(),
-        arrow_type(field.data_type(), input)
+        arrow_type(field.data_type())
             .map_err(|error| Error(format!("field {:?}: {error}", field.name())))?,
     ))
 }
 
-fn arrow_type(ty: &DataType, input: DecimalInput) -> Result<Type> {
+fn arrow_type(ty: &DataType) -> Result<Type> {
     use DataType::*;
     let kind = match ty {
         Null => Kind::Null,
         Boolean => Kind::Boolean,
         Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => Kind::Integer,
-        Float16 | Float32 | Float64 if input == DecimalInput::Text => Kind::Decimal,
         Float16 | Float32 | Float64 => Kind::Float,
         Decimal128(..) | Decimal256(..) => Kind::Decimal,
         Utf8 | LargeUtf8 | Utf8View => Kind::String,
@@ -379,12 +492,12 @@ fn arrow_type(ty: &DataType, input: DecimalInput) -> Result<Type> {
         | LargeList(item)
         | LargeListView(item)
         | FixedSizeList(item, _) => {
-            return Ok(Type::list(arrow_type(item.data_type(), input)?, true));
+            return Ok(Type::list(arrow_type(item.data_type())?, true));
         }
         Struct(fields) => Kind::Object(
             fields
                 .iter()
-                .map(|field| arrow_field(field, input))
+                .map(|field| arrow_field(field))
                 .collect::<Result<_>>()?,
         ),
         _ => return error(format!("unsupported file data type {ty}")),

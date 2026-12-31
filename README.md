@@ -36,7 +36,7 @@ Add `~/.local/bin` to your `PATH` to run `santaql` by name. To install elsewhere
 
 ### Direct Linux download with wget
 
-The Linux executables bundle DuckDB and target Ubuntu 22.04 or newer. Download the executable for your architecture and check its SHA-256 checksum before running it.
+The Linux archives bundle DuckDB and include the hotel and NYC flights samples. Choose your architecture and verify the archive before extracting it. The binaries target Ubuntu 22.04 or newer.
 
 ```sh
 (
@@ -47,17 +47,18 @@ The Linux executables bundle DuckDB and target Ubuntu 22.04 or newer. Download t
     aarch64|arm64) arch=arm64 ;;
     *) echo "SantaQL v${version} has Linux downloads for x86-64 and ARM64." >&2; exit 1 ;;
   esac
-  binary="santaql-${version}-linux-$arch"
+  package="santaql-${version}-linux-$arch"
+  archive="$package.tar.gz"
   release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
-  wget -O "$binary" "$release/$binary"
-  wget -O "$binary.sha256" "$release/$binary.sha256"
-  sha256sum -c "$binary.sha256"
-  chmod +x "$binary"
-  "./$binary" --version
+  wget -O "$archive" "$release/$archive"
+  wget -O "$archive.sha256" "$release/$archive.sha256"
+  sha256sum -c "$archive.sha256"
+  tar -xzf "$archive"
+  "./$package/santaql" --version
 )
 ```
 
-Run the downloaded executable with no arguments to open the workspace. The [release archives](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.9) also include the hotel and NYC flights samples.
+Run the extracted executable with no arguments to open the workspace.
 
 ### Homebrew
 

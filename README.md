@@ -4,9 +4,9 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 ## Get the CLI
 
-**v0.0.9**
+**v0.0.10**
 
-Download the [v0.0.9 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.9/santaql-0.0.9-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.9). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.10 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.10/santaql-0.0.10-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.10). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
 
 ### Direct install with curl
 
@@ -15,7 +15,7 @@ On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, 
 ```sh
 (
   set -eu
-  version=0.0.9
+  version=0.0.10
   package="santaql-${version}-macos-arm64"
   release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
   install_dir="${SANTAQL_INSTALL_DIR:-$HOME/.local/bin}"
@@ -41,7 +41,7 @@ The Linux archives bundle DuckDB and include the hotel and NYC flights samples. 
 ```sh
 (
   set -eu
-  version=0.0.9
+  version=0.0.10
   case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -76,7 +76,7 @@ For an existing Homebrew installation, run `brew update && brew upgrade pinkfloy
 With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
 
 ```sh
-cargo install santaql --version 0.0.9 --locked
+cargo install santaql --version 0.0.10 --locked
 ```
 
 Build from a checkout with a Rust toolchain and a C++ compiler.

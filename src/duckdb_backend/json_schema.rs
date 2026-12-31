@@ -9,7 +9,7 @@ use std::{
 use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::{RegistrationError, decimal_text_fits, io_error};
+use super::{IntegerInput, RegistrationError, decimal_text_fits, io_error};
 use crate::{
     Error, Result, error,
     plan::{Field, Kind, Schema, TimestampPrecision, Type},
@@ -31,10 +31,10 @@ pub(super) fn read_sidecar(sidecar: &Path) -> Result<Option<Schema>> {
 pub(super) fn read(
     path: &Path,
     sample: Option<usize>,
-) -> std::result::Result<(Schema, bool), RegistrationError> {
+) -> std::result::Result<(Schema, Option<IntegerInput>), RegistrationError> {
     let sidecar = path.with_extension("schema.json");
     if let Some(schema) = read_sidecar(&sidecar)? {
-        return Ok((schema, false));
+        return Ok((schema, Some(IntegerInput::Declared)));
     }
     let mut input = BufReader::new(File::open(path).map_err(io_error(path))?);
     let mut schema = Type::object(Vec::new(), false);
@@ -88,7 +88,7 @@ pub(super) fn read(
             sidecar.display()
         ))));
     }
-    Ok((fields, sample.is_some()))
+    Ok((fields, sample.map(|_| IntegerInput::Sampled)))
 }
 
 fn starts_with_array(input: &mut impl BufRead) -> std::io::Result<bool> {

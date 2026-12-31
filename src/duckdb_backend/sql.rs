@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result, plan::*};
 
-use super::{DecimalInput, Reader, Source, decimal_text_fits};
+use super::{DecimalInput, IntegerInput, Reader, Source, decimal_text_fits};
 
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -16,21 +16,35 @@ pub(super) fn json_needs_tokens(ty: &Type, check_integer: bool) -> bool {
     contains_kind(ty, &Kind::Decimal) || check_integer && contains_kind(ty, &Kind::Integer)
 }
 
-pub(super) fn json_token_reader(filename: &str, path: &str) -> String {
+pub(super) fn json_token_reader(filename: &str, path: &str, shared_tokens: bool) -> String {
+    let row_error = string(&format!("{path}: a relation requires JSON objects as rows"));
+    let exact = if shared_tokens {
+        format!(", {} AS exact", json_exact("json"))
+    } else {
+        String::new()
+    };
+    format!(
+        "(SELECT json AS raw{exact} FROM read_json_objects({filename})
+          WHERE CASE WHEN json_type(json) = 'OBJECT' THEN true ELSE error({row_error}) END)"
+    )
+}
+
+fn json_exact(raw: &str) -> String {
     // The raw reader keeps each record's original bytes. Tokenize the row
     // before JSON extraction can parse its numbers as Double. Entire JSON
     // strings, including escapes, match before the numeric alternative.
     let number = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
     let tokens = string(&format!(r#""(?:[^"\\]|\\.)*"|{number}|[^"0-9-]+|."#));
     let number = string(&format!("^(?:{number})$"));
-    let row_error = string(&format!("{path}: a relation requires JSON objects as rows"));
+    // Bare integers with at most 18 digits survive DuckDB's JSON parser
+    // exactly. This conservative search can also match inside strings.
+    let needs_quoting = string(r"[0-9][.eE][+-]?[0-9]|[0-9]{19}");
     format!(
-        "(SELECT json AS raw, CAST(array_to_string(
-            list_transform(regexp_extract_all(CAST(json AS VARCHAR), {tokens}),
+        "(CASE WHEN regexp_matches(CAST({raw} AS VARCHAR), {needs_quoting}) THEN CAST(array_to_string(
+            list_transform(regexp_extract_all(CAST({raw} AS VARCHAR), {tokens}),
                 lambda token: CASE WHEN regexp_full_match(token, {number})
-                                   THEN '\"' || token || '\"' ELSE token END), '') AS JSON) AS exact
-          FROM read_json_objects({filename})
-          WHERE CASE WHEN json_type(json) = 'OBJECT' THEN true ELSE error({row_error}) END)"
+                                   THEN '\"' || token || '\"' ELSE token END), '') AS JSON)
+            ELSE {raw} END)"
     )
 }
 
@@ -315,14 +329,27 @@ impl Translator<'_> {
                     .map(|field| {
                         let column = ident(&field.name);
                         let value = format!("q.{column}");
-                        let value = if let Reader::JsonTokens { check_integer, .. } = &source.reader {
+                        let value = if let Reader::JsonTokens { integer_input, .. } = &source.reader {
                             let path = format!("{}: {}", source.path.display(), field.name);
-                            self.json_scan_value(
-                                &json_child("q.raw", &field.name),
-                                &json_child("q.exact", &field.name),
-                                &field.ty,
-                                *check_integer,
-                                &path,
+                            let pointer = json_pointer(&field.name);
+                            if let Some(input) = integer_input && field.ty.kind == Kind::Integer {
+                                json_top_integer("q.raw", &pointer, &path, *input)
+                            } else {
+                                self.json_scan_value(
+                                    &json_child("q.raw", &field.name),
+                                    &json_child("q.exact", &field.name),
+                                    &field.ty,
+                                    *integer_input,
+                                    &path,
+                                )
+                            }
+                        } else if matches!(&source.reader, Reader::Csv { declared_integers, .. }
+                            if declared_integers.contains(&field.name))
+                        {
+                            checked_integer_text(
+                                &value,
+                                &format!("{}: {}", source.path.display(), field.name),
+                                IntegerInput::Declared,
                             )
                         } else if inline {
                             cast(&value, &field.ty)
@@ -334,9 +361,10 @@ impl Translator<'_> {
                                 // missed padded identifiers. Check the raw text.
                                 let message = string(&format!("{path}: CSV value has leading zeros; declare this column as String in its schema sidecar"));
                                 let converted = if field.ty.kind == Kind::Integer {
-                                    checked_sampled_integer(
+                                    checked_integer_text(
                                         &value,
                                         &format!("{}: {}", source.path.display(), field.name),
+                                        IntegerInput::Sampled,
                                     )
                                 } else {
                                     converted
@@ -635,35 +663,43 @@ impl Translator<'_> {
         raw: &str,
         exact: &str,
         ty: &Type,
-        check_integer: bool,
+        integer_input: Option<IntegerInput>,
         path: &str,
     ) -> String {
-        if !json_needs_tokens(ty, check_integer) {
-            let structure = string(&json_structure(ty).to_string());
-            return format!("json_transform_strict({raw}, {structure})");
-        }
         let value = format!("json_extract_string({exact}, '$')");
         let (expected, converted) = match &ty.kind {
-            Kind::Integer => return checked_sampled_integer(&value, path),
+            Kind::Integer if let Some(input) = integer_input => {
+                return checked_integer_text(&value, path, input);
+            }
             Kind::Decimal => return checked_decimal(&value, DecimalInput::Text, path),
             Kind::List(element) => {
                 let item = self.local();
+                let array = format!("json_extract({raw}, '$[*]')");
+                let (items, raw_item, exact_item) =
+                    if json_needs_tokens(element, integer_input.is_some()) {
+                        (
+                            format!("list_zip({array}, json_extract({exact}, '$[*]'))"),
+                            format!("{item}[1]"),
+                            format!("{item}[2]"),
+                        )
+                    } else {
+                        (array, item.clone(), item.clone())
+                    };
                 let mapped = self.json_scan_value(
-                    &format!("{item}[1]"),
-                    &format!("{item}[2]"),
+                    &raw_item,
+                    &exact_item,
                     element,
-                    check_integer,
+                    integer_input,
                     &format!("{path}[]"),
                 );
                 (
                     "ARRAY",
-                    format!(
-                        "list_transform(list_zip(json_extract({raw}, '$[*]'), json_extract({exact}, '$[*]')),
-                            lambda {item}: {mapped})"
-                    ),
+                    format!("list_transform({items}, lambda {item}: {mapped})"),
                 )
             }
-            Kind::Object(fields) => {
+            Kind::Object(fields) if !fields.is_empty() => {
+                // Check leaves individually so missing fields in an existing
+                // object remain null, including siblings of exact numbers.
                 let fields = fields
                     .iter()
                     .map(|field| {
@@ -671,7 +707,7 @@ impl Translator<'_> {
                             &json_child(raw, &field.name),
                             &json_child(exact, &field.name),
                             &field.ty,
-                            check_integer,
+                            integer_input,
                             &format!("{path}.{}", field.name),
                         );
                         format!("{} := {value}", ident(&field.name))
@@ -680,7 +716,10 @@ impl Translator<'_> {
                     .join(", ");
                 ("OBJECT", format!("struct_pack({fields})"))
             }
-            _ => unreachable!("only exact numeric types and their containers require JSON tokens"),
+            _ => {
+                let structure = string(&serde_json::Value::String(data_type(ty)).to_string());
+                return format!("json_transform_strict({raw}, {structure})");
+            }
         };
         let message = string(&format!("{path}: expected JSON {expected}"));
         format!(
@@ -906,7 +945,12 @@ impl Translator<'_> {
                 } else {
                     right_sql
                 };
-                if *operator == Binary::Div && expr.ty.kind == Kind::Decimal {
+                if *operator == Binary::Div
+                    && left.ty.kind == Kind::Integer
+                    && right.ty.kind == Kind::Integer
+                {
+                    self.integer_ratio(&left_sql, &right_sql)
+                } else if *operator == Binary::Div && expr.ty.kind == Kind::Decimal {
                     let left_scale = numeric_scale(&left.ty);
                     let right_scale = numeric_scale(&right.ty);
                     self.decimal_ratio(
@@ -994,6 +1038,27 @@ impl Translator<'_> {
                 }
             }
         })
+    }
+
+    fn integer_ratio(&mut self, left: &str, right: &str) -> String {
+        let ratio = self.local();
+        let (n, d) = (format!("{ratio}.n"), format!("{ratio}.d"));
+        // A scaled i64 numerator needs at most 94 bits, and twice the
+        // remainder needs at most 64. The rounded quotient fits Decimal(38,0).
+        bind_value(
+            &ratio,
+            &format!(
+                "struct_pack(n := CAST({left} AS HUGEINT) * 1000000000, d := CAST({right} AS HUGEINT))"
+            ),
+            &format!(
+                "CASE WHEN {n} IS NULL OR {d} IS NULL THEN NULL
+                      WHEN {d} = 0 THEN error('division by zero')
+                      ELSE CAST(({n} // {d}) +
+                           CASE WHEN 2 * abs({n} % {d}) >= abs({d})
+                                THEN sign({n}) * sign({d}) ELSE 0 END AS DECIMAL(38,0))
+                           * 0.000000001 END"
+            ),
+        )
     }
 
     fn decimal_ratio(
@@ -1237,21 +1302,11 @@ fn integer_units(value: &str, scale: usize) -> String {
 }
 
 fn json_child(value: &str, field: &str) -> String {
-    let pointer = format!("/{}", field.replace('~', "~0").replace('/', "~1"));
-    format!("json_extract({value}, {})", string(&pointer))
+    format!("json_extract({value}, {})", json_pointer(field))
 }
 
-fn json_structure(ty: &Type) -> serde_json::Value {
-    match &ty.kind {
-        Kind::List(element) => serde_json::Value::Array(vec![json_structure(element)]),
-        Kind::Object(fields) if !fields.is_empty() => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|field| (field.name.clone(), json_structure(&field.ty)))
-                .collect(),
-        ),
-        _ => serde_json::Value::String(data_type(ty)),
-    }
+fn json_pointer(field: &str) -> String {
+    string(&format!("/{}", field.replace('~', "~0").replace('/', "~1")))
 }
 
 fn contains_kind(ty: &Type, target: &Kind) -> bool {
@@ -1368,7 +1423,7 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
         format!("TRY(cast_to_type({decimal}, {value})) = {value}")
     };
     let hint = if input == DecimalInput::Csv {
-        "; declare this column as Float in its schema sidecar if approximation is intended"
+        ". Declare this column as String in its schema sidecar for exact identifiers, or as Float if approximation is intended"
     } else {
         ""
     };
@@ -1380,17 +1435,44 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     )
 }
 
-fn checked_sampled_integer(value: &str, path: &str) -> String {
+fn checked_integer_text(value: &str, path: &str, input: IntegerInput) -> String {
     let text = format!("trim({value})");
     let exact = text_fits_scale(&text, 0);
-    let message = string(&format!(
-        "{path}: value cannot be represented without loss as Integer; use full inference or declare the field in a schema sidecar"
-    ));
+    let message = integer_input_error(path, input);
     format!(
         "CASE WHEN {value} IS NULL THEN NULL
+              WHEN regexp_full_match({text}, '[+-]?[0-9]+')
+                THEN coalesce(TRY_CAST({text} AS BIGINT), error({message}))
               WHEN {exact} THEN coalesce(TRY_CAST(TRY_CAST({text} AS DECIMAL(38,9)) AS BIGINT), error({message}))
               ELSE error({message}) END"
     )
+}
+
+fn json_top_integer(raw: &str, pointer: &str, path: &str, input: IntegerInput) -> String {
+    let value = format!("json_extract_string({raw}, {pointer})");
+    // Ask for the token type at the original path. DuckDB's signed and
+    // unsigned JSON integer tokens keep all their digits. Only a Double token
+    // needs the original spelling recovered before the exactness check.
+    let kind = format!("json_type({raw}, {pointer})");
+    let message = integer_input_error(path, input);
+    let exact = format!("json_extract_string({}, {pointer})", json_exact(raw));
+    format!(
+        "CASE WHEN {kind} IN ('BIGINT', 'UBIGINT') THEN coalesce(TRY_CAST({value} AS BIGINT), error({message}))
+              WHEN {kind} = 'DOUBLE' THEN {}
+              ELSE {} END",
+        checked_integer_text(&exact, path, input),
+        checked_integer_text(&value, path, input),
+    )
+}
+
+fn integer_input_error(path: &str, input: IntegerInput) -> String {
+    let hint = match input {
+        IntegerInput::Sampled => "use full inference or declare the field in a schema sidecar",
+        IntegerInput::Declared => "choose a type that preserves the value in its schema sidecar",
+    };
+    string(&format!(
+        "{path}: value cannot be represented without loss as Integer; {hint}"
+    ))
 }
 
 fn text_fits_scale(text: &str, scale: usize) -> String {

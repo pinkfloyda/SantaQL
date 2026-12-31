@@ -2343,14 +2343,15 @@ fn cli_schema_sampling_limits_inference_without_limiting_query_rows() {
 }
 
 #[test]
-fn cli_warns_about_intermediate_order_without_warning_for_top_n_or_list_order() {
+fn cli_warns_for_intermediate_sorts_and_keeps_terminal_and_list_sorts_quiet() {
     use std::process::Command;
     let temp = TempDir::new();
     fs::write(temp.0.join("Numbers.csv"), "id\n1\n2\n").unwrap();
     for (query, warned) in [
         ("Numbers | order by id desc { id }", true),
         ("Numbers | order by id desc", false),
-        ("Numbers | order by id desc | limit 1 { id }", false),
+        ("Numbers | order by id desc | limit 1", false),
+        ("Numbers | order by id desc | limit 1 { id }", true),
         (
             "Numbers { ordered: collect(Numbers { id } | order by id) }",
             false,
@@ -2923,4 +2924,193 @@ fn csv_decimal_precision_diagnostic_suggests_explicit_float_sidecar() {
         "T",
         r#"[{"x":0.30000000000000004}]"#,
     );
+}
+
+#[test]
+fn integer_division_uses_exact_fixed_width_math_against_an_independent_oracle() {
+    use std::fmt::Write;
+
+    let temp = TempDir::new();
+    let mut csv = String::from("id,a,b\n");
+    let mut pairs = vec![
+        (i64::MIN, -1),
+        (i64::MAX, -1),
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MIN),
+        (1, 2_000_000_000),
+        (-1, 2_000_000_000),
+        (1, -2_000_000_000),
+        (1, 2_000_000_001),
+        (1, 1_999_999_999),
+        (0, -11),
+    ];
+    let mut seed = 314159_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed as i64
+    };
+    pairs.extend((0..512).map(|_| (next(), next() | 1)));
+    for (id, (a, b)) in pairs.iter().enumerate() {
+        writeln!(csv, "{id},{a},{b}").unwrap();
+    }
+    writeln!(csv, "{},,0", pairs.len()).unwrap();
+    writeln!(csv, "{},1,", pairs.len() + 1).unwrap();
+    fs::write(temp.0.join("T.csv"), csv).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let plan = db.plan("T { id, x: a / b } | order by id").unwrap();
+    let sql = db.sql(&plan).unwrap();
+    assert!(
+        sql.contains(" // ") && !sql.contains("string_split"),
+        "{sql}"
+    );
+    let rows = db.execute(&plan).unwrap();
+    assert_eq!(rows.len(), pairs.len() + 2);
+    for (row, (a, b)) in rows.iter().zip(&pairs) {
+        let numerator = i128::from(*a).abs() * 1_000_000_000;
+        let denominator = i128::from(*b).abs();
+        let units = (2 * numerator + denominator) / (2 * denominator);
+        let sign = if units != 0 && (*a < 0) != (*b < 0) {
+            "-"
+        } else {
+            ""
+        };
+        let text = format!(
+            "{sign}{}.{:09}",
+            units / 1_000_000_000,
+            units % 1_000_000_000
+        );
+        assert_eq!(
+            row["x"],
+            serde_json::from_str::<Value>(&text).unwrap(),
+            "{a} / {b}"
+        );
+    }
+    assert!(rows[pairs.len()..].iter().all(|row| row["x"].is_null()));
+}
+
+#[test]
+fn integer_division_still_checks_rows_before_limit_and_averages_rounded_values() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("T.csv"),
+        "g,a,b\nzero,0,3\nvalues,1,3\nvalues,1,3\nvalues,2,3\nempty,,3\nlate,7,0\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let error = db.run("T { x:a/b } | limit 1").unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+    assert_exact_rows(
+        &db,
+        "T | filter g != 'late' | group by g { m:avg(a/b) } | order by g",
+        r#"[{"g":"empty","m":null},{"g":"values","m":0.444444444},{"g":"zero","m":0.000000000}]"#,
+    );
+    // Dividing the sum crosses the half-nanounit boundary. Averaging the
+    // three rounded row values (zero, zero, one nanounit) stays below it.
+    assert_exact_rows(
+        &db,
+        "T | filter g == 'values' | stats { m:avg(a/3000000000), s:sum(a) } { m, d:s/6000000000 }",
+        r#"[{"m":0.000000000,"d":0.000000001}]"#,
+    );
+}
+
+#[test]
+fn declared_integer_import_rejects_fractions_before_filtering_in_each_format() {
+    let temp = TempDir::new();
+    for (filename, invalid, valid) in [
+        ("T.csv", "x\n2\n1.7\n", "x\n2\n9223372036854775807.0\n"),
+        (
+            "T.json",
+            r#"[{"x":2},{"x":1.7}]"#,
+            r#"[{"x":2},{"x":9223372036854775807.0}]"#,
+        ),
+        (
+            "T.jsonl",
+            "{\"x\":2}\n{\"x\":1.7}\n",
+            "{\"x\":2}\n{\"x\":9223372036854775807.0}\n",
+        ),
+    ] {
+        let path = temp.0.join(filename);
+        fs::write(temp.0.join("T.schema.json"), r#"{"x":"Integer"}"#).unwrap();
+        for sample in [None, Some(1)] {
+            for token in ["1.7", "1.00000000000000001", "9223372036854775808"] {
+                fs::write(&path, invalid.replace("1.7", token)).unwrap();
+                let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+                let error = db.run("T | filter x == 2").unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("{filename}: x"))
+                        && error.contains("without loss as Integer"),
+                    "{token}: {error}"
+                );
+            }
+            fs::write(&path, valid).unwrap();
+            let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+            assert_exact_rows(
+                &db,
+                "T | order by x",
+                r#"[{"x":2},{"x":9223372036854775807}]"#,
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn csv_large_identifier_diagnostic_offers_lossless_string_sidecar() {
+    let temp = TempDir::new();
+    let id = "123456789012345678901234567890123";
+    fs::write(temp.0.join("T.csv"), format!("id\n{id}\n")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let error = db.run("T").unwrap_err().to_string();
+    assert!(
+        error.contains("String")
+            && error.contains("exact")
+            && error.contains("Float")
+            && error.contains("approximation"),
+        "{error}"
+    );
+    fs::write(temp.0.join("T.schema.json"), r#"{"id":"String"}"#).unwrap();
+    assert_eq!(
+        Database::open_folder(&temp.0).unwrap().run("T").unwrap(),
+        [json!({"id":id})]
+    );
+}
+
+#[test]
+fn cli_warns_for_projected_top_n_and_final_sort_orders_full_membership() {
+    use std::process::Command;
+
+    let temp = TempDir::new();
+    Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!(
+            "COPY (SELECT id FROM range(100000) r(id) ORDER BY hash(id)) TO {} (FORMAT PARQUET)",
+            quote(&temp.0.join("T.parquet")),
+        ))
+        .unwrap();
+    let top_n = "T | order by id desc | limit 50000 { id }";
+    for (query, sorted) in [
+        (top_n.to_owned(), false),
+        (format!("{top_n} | order by id desc"), true),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(["-q", &query])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("intermediate order by").count(),
+            usize::from(!sorted),
+            "{stderr}"
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let ids: Vec<_> = rows.iter().map(|row| row["id"].as_i64().unwrap()).collect();
+        if sorted {
+            assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
+        }
+        let mut membership = ids;
+        membership.sort_unstable();
+        assert!(membership.into_iter().eq(50_000..100_000));
+    }
 }

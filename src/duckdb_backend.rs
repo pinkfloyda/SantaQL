@@ -46,7 +46,7 @@ enum Reader {
     Fixed(String),
     JsonTokens {
         reader: String,
-        check_integer: bool,
+        integer_input: Option<IntegerInput>,
     },
     Csv {
         stamp: Option<(u64, SystemTime)>,
@@ -54,6 +54,7 @@ enum Reader {
         fallback: String,
         sampled: bool,
         inferred_numbers: BTreeSet<String>,
+        declared_integers: BTreeSet<String>,
     },
 }
 
@@ -67,6 +68,7 @@ impl Source {
                 fallback,
                 sampled,
                 inferred_numbers,
+                ..
             } => {
                 if stamp.is_some() && csv_stamp(&self.path) == *stamp {
                     (fixed, sampled.then_some(inferred_numbers))
@@ -92,6 +94,12 @@ enum DecimalInput {
     Csv,
     /// Check the physical numeric value read from Parquet.
     Native,
+}
+
+#[derive(Clone, Copy)]
+enum IntegerInput {
+    Sampled,
+    Declared,
 }
 
 enum RegistrationError {
@@ -266,17 +274,21 @@ impl Database {
                 )
             }
             Format::Json => {
-                let (schema, sampled) = json_schema::read(&path, sample)?;
+                let (schema, integer_input) = json_schema::read(&path, sample)?;
                 validate_schema(&schema).map_err(|error| {
                     RegistrationError::InvalidJsonSchema(Error(format!("{path_text}: {error}")))
                 })?;
                 let reader = if schema
                     .iter()
-                    .any(|field| sql::json_needs_tokens(&field.ty, sampled))
+                    .any(|field| sql::json_needs_tokens(&field.ty, integer_input.is_some()))
                 {
+                    let shared_tokens = schema.iter().any(|field| {
+                        field.ty.kind != Kind::Integer
+                            && sql::json_needs_tokens(&field.ty, integer_input.is_some())
+                    });
                     Reader::JsonTokens {
-                        reader: sql::json_token_reader(&filename, path_text),
-                        check_integer: sampled,
+                        reader: sql::json_token_reader(&filename, path_text, shared_tokens),
+                        integer_input,
                     }
                 } else {
                     let columns = schema
@@ -405,8 +417,14 @@ impl Database {
             })
             .map(|field| field.name.clone())
             .collect();
+        let declared_integers: BTreeSet<_> = schema
+            .iter()
+            .filter(|field| field.ty.kind == Kind::Integer && declared_names.contains(&field.name))
+            .map(|field| field.name.clone())
+            .collect();
         let column = |field: &Field, check_zeros: bool| {
             let physical = if field.ty.kind == Kind::Decimal
+                || declared_integers.contains(&field.name)
                 || check_zeros && inferred_numbers.contains(&field.name)
             {
                 "VARCHAR".into()
@@ -453,6 +471,7 @@ impl Database {
                 fallback,
                 sampled,
                 inferred_numbers,
+                declared_integers,
             },
             schema,
         ))

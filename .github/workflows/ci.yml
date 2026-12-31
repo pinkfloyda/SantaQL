@@ -30,3 +30,20 @@ jobs:
         run: |
           python3 examples/openalex/check.py target/debug/santaql
           python3 examples/earthquakes/check.py target/debug/santaql
+
+  division-smoke:
+    name: Exact division release smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      RUST_VERSION: '1.101.0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Build the release CLI
+        run: cargo "+$RUST_VERSION" build --release --locked --all-features
+      - name: Check exact division and per-row costs
+        run: python3 scripts/check_division.py target/release/santaql

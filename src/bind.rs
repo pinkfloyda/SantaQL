@@ -10,9 +10,18 @@ use crate::{
 };
 
 pub fn compile(query: &str, catalog: &Catalog) -> Result<Plan> {
+    compile_with_unavailable(query, catalog, &BTreeMap::new())
+}
+
+pub(crate) fn compile_with_unavailable(
+    query: &str,
+    catalog: &Catalog,
+    unavailable: &BTreeMap<String, Error>,
+) -> Result<Plan> {
     let document = parser::parse(query)?;
     let mut binder = Binder {
         catalog,
+        unavailable,
         named: BTreeMap::new(),
         next: 0,
     };
@@ -28,6 +37,7 @@ pub fn compile(query: &str, catalog: &Catalog) -> Result<Plan> {
 
 struct Binder<'a> {
     catalog: &'a Catalog,
+    unavailable: &'a BTreeMap<String, Error>,
     named: BTreeMap<String, Arc<Plan>>,
     next: u32,
 }
@@ -126,10 +136,12 @@ impl Binder<'_> {
                 },
             });
         }
-        let schema = self
-            .catalog
-            .get(name)
-            .ok_or_else(|| Error(format!("unknown relation {name:?}")))?;
+        let schema = self.catalog.get(name).ok_or_else(|| {
+            self.unavailable
+                .get(name)
+                .map(|error| Error(error.0.clone()))
+                .unwrap_or_else(|| Error(format!("unknown relation {name:?}")))
+        })?;
         Ok(Plan::scan(name, schema.clone()))
     }
 

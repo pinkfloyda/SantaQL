@@ -148,7 +148,7 @@ pub(super) fn run() -> Result<()> {
     let plan = database.plan(&query)?;
     match output {
         Output::Rows => {
-            if has_intermediate_order(&plan, true) {
+            if !matches!(plan.node, Relation::Order { .. }) && has_intermediate_order(&plan, true) {
                 eprintln!(
                     "santaql: warning: an intermediate order by does not guarantee result order"
                 );
@@ -163,16 +163,14 @@ pub(super) fn run() -> Result<()> {
     Ok(())
 }
 
-fn has_intermediate_order(plan: &Plan, final_stage: bool) -> bool {
+fn has_intermediate_order(plan: &Plan, terminal_top_n: bool) -> bool {
     match &plan.node {
-        Relation::Order { input, limit, .. } => {
-            (!final_stage && limit.is_none()) || has_intermediate_order(input, false)
-        }
+        Relation::Order { limit, .. } => limit.is_none() || !terminal_top_n,
         Relation::Join { left, right, .. } => {
             has_intermediate_order(left, false) || has_intermediate_order(right, false)
         }
+        Relation::Project { input, .. } => has_intermediate_order(input, terminal_top_n),
         Relation::Filter { input, .. }
-        | Relation::Project { input, .. }
         | Relation::Expand { input, .. }
         | Relation::Aggregate { input, .. }
         | Relation::Distinct(input)

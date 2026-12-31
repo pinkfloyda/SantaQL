@@ -270,6 +270,39 @@ mod tests {
     }
 
     #[test]
+    fn workspace_keeps_the_cause_of_an_incompatible_json_source() {
+        let temp = TempDir::new();
+        fs::write(temp.0.join("Good.csv"), "id\n00501\n").unwrap();
+        fs::write(temp.0.join("Bad.json"), r#"[{"x":1},{"x":"abc"}]"#).unwrap();
+        let mut session = Session {
+            database: Database::new().unwrap(),
+            paths: BTreeMap::new(),
+        };
+        let report = session.load(&temp.0, |_| {});
+        assert!(
+            report.contains("Loaded Good") && report.contains("incompatible JSON types"),
+            "{report}"
+        );
+        let rows: serde_json::Value =
+            serde_json::from_str(&session.query("Good").unwrap().json).unwrap();
+        assert_eq!(rows, serde_json::json!([{"id":"00501"}]));
+        for query in ["Bad", "Good | join Bad [b] on b.x == 1"] {
+            let error = session.query(query).err().unwrap().to_string();
+            assert!(
+                error.contains("Bad.json") && error.contains("incompatible JSON types"),
+                "{error}"
+            );
+        }
+        fs::write(temp.0.join("Bad.json"), r#"[{"x":1}]"#).unwrap();
+        assert!(
+            session
+                .load_file(&temp.0.join("Bad.json"))
+                .starts_with("Loaded Bad")
+        );
+        assert_eq!(session.query("Bad").unwrap().rows, 1);
+    }
+
+    #[test]
     fn files_keep_their_names_across_loads_even_when_one_fails() {
         let (jobs, responses) = start().unwrap();
         let path =

@@ -9,7 +9,7 @@ use std::{
 use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::{decimal_text_fits, io_error};
+use super::{RegistrationError, decimal_text_fits, io_error};
 use crate::{
     Error, Result, error,
     plan::{Field, Kind, Schema, TimestampPrecision, Type},
@@ -28,25 +28,35 @@ pub(super) fn read_sidecar(sidecar: &Path) -> Result<Option<Schema>> {
         .map_err(|error| Error(format!("{}: {error}", sidecar.display())))
 }
 
-pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
+pub(super) fn read(
+    path: &Path,
+    sample: Option<usize>,
+) -> std::result::Result<(Schema, bool), RegistrationError> {
     let sidecar = path.with_extension("schema.json");
     if let Some(schema) = read_sidecar(&sidecar)? {
-        return Ok(schema);
+        return Ok((schema, false));
     }
     let mut input = BufReader::new(File::open(path).map_err(io_error(path))?);
     let mut schema = Type::object(Vec::new(), false);
-    let source_error = |error: serde_json::Error| Error(format!("{}: {error}", path.display()));
-    if let Some(limit) = sample
-        && starts_with_array(&mut input).map_err(io_error(path))?
-    {
+    let source_error = |error: serde_json::Error| {
+        let cause = Error(format!("{}: {error}", path.display()));
+        if error.is_data() {
+            RegistrationError::InvalidJsonSchema(cause)
+        } else {
+            RegistrationError::Invalid(cause)
+        }
+    };
+    if starts_with_array(&mut input).map_err(io_error(path))? {
         let mut complete = false;
-        let result = serde_json::Deserializer::from_reader(input).deserialize_seq(ArraySample {
+        let mut parser = serde_json::Deserializer::from_reader(input);
+        let result = parser.deserialize_seq(ArrayRows {
             schema: &mut schema,
-            limit,
+            limit: sample,
             complete: &mut complete,
         });
         if !complete {
             result.map_err(source_error)?;
+            parser.end().map_err(source_error)?;
         }
     } else {
         let stream = serde_json::Deserializer::from_reader(input).into_iter::<Value>();
@@ -57,8 +67,12 @@ pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
                 value => vec![value],
             };
             for record in records.into_iter().take(remaining) {
-                add_record(&mut schema, record)
-                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+                add_record(&mut schema, record).map_err(|error| {
+                    RegistrationError::InvalidJsonSchema(Error(format!(
+                        "{}: {error}",
+                        path.display()
+                    )))
+                })?;
                 remaining -= 1;
             }
             if remaining == 0 {
@@ -68,13 +82,13 @@ pub(super) fn read(path: &Path, sample: Option<usize>) -> Result<Schema> {
     }
     let fields = object(schema)?;
     if fields.is_empty() {
-        return error(format!(
+        return Err(RegistrationError::InvalidJsonSchema(Error(format!(
             "{}: cannot infer row fields; add {}",
             path.display(),
             sidecar.display()
-        ));
+        ))));
     }
-    Ok(fields)
+    Ok((fields, sample.is_some()))
 }
 
 fn starts_with_array(input: &mut impl BufRead) -> std::io::Result<bool> {
@@ -101,13 +115,13 @@ fn add_record(schema: &mut Type, record: Value) -> Result<()> {
     Ok(())
 }
 
-struct ArraySample<'a> {
+struct ArrayRows<'a> {
     schema: &'a mut Type,
-    limit: usize,
+    limit: Option<usize>,
     complete: &'a mut bool,
 }
 
-impl<'de> Visitor<'de> for ArraySample<'_> {
+impl<'de> Visitor<'de> for ArrayRows<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -115,7 +129,7 @@ impl<'de> Visitor<'de> for ArraySample<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut records: A) -> std::result::Result<(), A::Error> {
-        for _ in 0..self.limit {
+        for _ in 0..self.limit.unwrap_or(usize::MAX) {
             let Some(record) = records.next_element()? else {
                 return Ok(());
             };

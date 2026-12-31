@@ -2454,3 +2454,473 @@ fn list_and_object_literals_and_length_match_direct_sql() {
         ),
     );
 }
+
+fn write_late_fraction_sources(folder: &Path) {
+    let mut csv = String::from("id,x\n");
+    let mut records = Vec::new();
+    for id in 0..3000 {
+        csv.push_str(&format!("{id},{id}\n"));
+        records.push(json!({"id":id,"x":id}));
+    }
+    csv.push_str("3000,1.7\n");
+    records.push(serde_json::from_str(r#"{"id":3000,"x":1.7,"late":true}"#).unwrap());
+    fs::write(folder.join("C.csv"), csv).unwrap();
+    fs::write(folder.join("J.json"), serde_json::to_vec(&records).unwrap()).unwrap();
+}
+
+#[test]
+fn sampled_integer_conversions_reject_late_fractions_before_filtering() {
+    use std::process::Command;
+
+    let temp = TempDir::new();
+    write_late_fraction_sources(&temp.0);
+    for (table, filename) in [("C", "C.csv"), ("J", "J.json")] {
+        let query = format!("{table} | filter x == 2 {{ id }}");
+        for sample in ["100", "2048"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+                .arg(&temp.0)
+                .args(["--sample-size", sample, "-q", &query])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success()
+                    && stderr.contains(&format!("{filename}: x"))
+                    && stderr.contains("Integer")
+                    && stderr.contains("full inference")
+                    && stderr.contains("schema sidecar"),
+                "{filename}, sample {sample}: {stderr}\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+}
+
+#[test]
+fn full_inference_keeps_late_fractions_and_json_fields() {
+    let temp = TempDir::new();
+    write_late_fraction_sources(&temp.0);
+    let db = Database::open_folder(&temp.0).unwrap();
+    for table in ["C", "J"] {
+        assert_eq!(
+            db.run(&format!("{table} | filter x == 2 {{ id }}"))
+                .unwrap(),
+            [json!({"id":2})]
+        );
+    }
+    assert_exact_rows(
+        &db,
+        "C | filter id == 3000",
+        r#"[{"id":3000,"x":1.700000000}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "J | filter id == 3000",
+        r#"[{"id":3000,"x":1.700000000,"late":true}]"#,
+    );
+}
+
+fn assert_exact_rows(db: &Database, query: &str, expected: &str) {
+    let expected: Vec<Value> = serde_json::from_str(expected).unwrap();
+    assert_eq!(db.run(query).unwrap(), expected, "{query}");
+}
+
+#[test]
+fn decimal_division_and_average_keep_all_nine_fractional_digits() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("D.csv"), "x\n123456789.123456789\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(&db, "D { d:x/1 }", r#"[{"d":123456789.123456789}]"#);
+    assert_exact_rows(
+        &db,
+        "D | stats { a:avg(x) }",
+        r#"[{"a":123456789.123456789}]"#,
+    );
+}
+
+#[test]
+fn wide_sum_division_and_integer_average_remain_exact() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("L.csv"),
+        "x\n9000000000000000001\n9000000000000000001\n9000000000000000001\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "L | stats {a:avg(x),s:sum(x)} {a,s,d:s/3}",
+        r#"[{"a":9000000000000000001.000000000,"s":27000000000000000003,"d":9000000000000000001.000000000}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "L | stats {s:sum(x)} | stats {a:avg(s)}",
+        r#"[{"a":27000000000000000003.000000000}]"#,
+    );
+}
+
+#[test]
+fn json_jsonl_and_csv_ingest_exact_decimal_tokens() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("J.json"), r#"[{"x":12345678.123456789}]"#).unwrap();
+    fs::write(temp.0.join("Lines.jsonl"), "{\"x\":12345678.123456789}\n").unwrap();
+    fs::write(temp.0.join("K.csv"), "x\n12345678.123456789\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for table in ["K", "J", "Lines"] {
+        assert_exact_rows(&db, table, r#"[{"x":12345678.123456789}]"#);
+        assert_exact_rows(
+            &db,
+            &format!("{table} | filter x == 12345678.123456789"),
+            r#"[{"x":12345678.123456789}]"#,
+        );
+    }
+}
+
+#[test]
+fn exact_division_rounds_once_and_checks_null_zero_and_overflow() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("R.csv"),
+        "x,zero,max\n1,0,99999999999999999999999999999.999999999\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "R { below:x/2000000001, tie:x/2000000000, negative:-x/2000000000,              negativeDivisor:x/-2000000000, carry:1999999999/2000000000,              mixed:x/0.2, min:-9223372036854775808/1, missing:null/zero, missingDecimal:null/0.0, missingBoth:null/null }",
+        r#"[{"below":0.000000000,"tie":0.000000001,"negative":-0.000000001,
+             "negativeDivisor":-0.000000001,"carry":1.000000000,"mixed":5.000000000,
+             "min":-9223372036854775808.000000000,"missing":null,"missingDecimal":null,"missingBoth":null}]"#,
+    );
+    for (query, diagnostic) in [
+        ("R { d:x/zero }", "division by zero"),
+        ("R { d:x/0.0 }", "division by zero"),
+        ("R { d:max/0.1 }", "Overflow in Decimal division"),
+    ] {
+        let error = db.run(query).unwrap_err().to_string();
+        assert!(error.contains(diagnostic), "{query}: {error}");
+    }
+}
+
+#[test]
+fn exact_division_keeps_each_rows_divisor_with_different_digit_counts() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("R.csv"),
+        "id,n,d\n1,0.000000001,0.200000000\n\
+         2,-9012262885592658161060786434.730317675,-8397073388383432429229393334.646082871\n\
+         3,500.000000000,8.000000000\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "R { id, v:n/d } | order by id",
+        r#"[{"id":1,"v":0.000000005},{"id":2,"v":1.073262370},{"id":3,"v":62.500000000}]"#,
+    );
+}
+
+#[test]
+fn exact_average_handles_large_totals_nulls_and_rounding() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("A.json"),
+        r#"[{"x":99999999999999999999999999999.999999999,"y":-0.000000001,"z":0.000000001},
+             {"x":99999999999999999999999999999.999999999,"y":0,"z":0},
+             {"x":null,"y":null,"z":null}]"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "A | stats { large:avg(x), negative:avg(y), positive:avg(z) }",
+        r#"[{"large":99999999999999999999999999999.999999999,
+             "negative":-0.000000001,"positive":0.000000001}]"#,
+    );
+    for predicate in ["x is null", "x < 0"] {
+        assert_exact_rows(
+            &db,
+            &format!("A | filter {predicate} | stats {{ a:avg(x) }}"),
+            r#"[{"a":null}]"#,
+        );
+    }
+}
+
+#[test]
+fn json_decimal_tokens_survive_nested_paths_escaped_strings_and_exponents() {
+    let temp = TempDir::new();
+    let source = temp.0.join("Nested.json");
+    fs::write(
+        &source,
+        r#"[{"id":1,"objects":[null,{"~x/y":1.2345678123456789e7,"text":"\u0031\"\\2.99"}]}, {"id":2,"objects":[]}, {"id":3,"objects":null}]"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let query = "Nested | order by id";
+    let expected = r#"[{"id":1,"objects":[null,{"~x/y":12345678.123456789,"text":"1\"\\2.99"}]},
+                       {"id":2,"objects":[]},{"id":3,"objects":null}]"#;
+    assert_exact_rows(&db, query, expected);
+    let sql = db.sql(&db.plan(query).unwrap()).unwrap();
+    let direct = sql_rows(&Connection::open_in_memory().unwrap(), &sql);
+    assert_eq!(
+        direct,
+        serde_json::from_str::<Vec<Value>>(expected).unwrap()
+    );
+
+    fs::write(
+        temp.0.join("Nested.schema.json"),
+        r#"{"id":"Integer","objects":[{"~x/y":"Decimal","text":"String"}]}"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(&db, query, expected);
+    fs::write(&source, r#"[{"id":1,"objects":[{"~x/y":1e-12}]}]"#).unwrap();
+    let error = db.run("Nested { id }").unwrap_err().to_string();
+    assert!(
+        error.contains("objects[].~x/y") && error.contains("without loss"),
+        "{error}"
+    );
+}
+
+#[test]
+fn json_array_inference_checks_eof_and_preserves_late_nested_fields() {
+    let temp = TempDir::new();
+    let path = temp.0.join("T.json");
+    let data =
+        r#"[{"id":1,"nested":[[null]]},{"id":2,"nested":[[12345678.123456789]],"late":true}]"#;
+    fs::write(&path, format!("  {data}\n")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "T | filter id == 2",
+        r#"[{"id":2,"nested":[[12345678.123456789]],"late":true}]"#,
+    );
+    for invalid in [format!("{data} invalid"), data.trim_end_matches(']').into()] {
+        fs::write(&path, invalid).unwrap();
+        let error = Database::open_folder(&temp.0).err().unwrap();
+        assert!(error.to_string().contains("T.json"), "{error}");
+        let error = Database::open_folder_skipping_unsupported(&temp.0, None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("T.json"), "{error}");
+        let sampled = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
+        assert!(
+            !sampled.catalog()["T"]
+                .iter()
+                .any(|field| field.name == "late")
+        );
+    }
+}
+
+#[test]
+fn batch_keeps_incompatible_json_diagnostics_without_breaking_other_sources() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    let good = temp.0.join("Good.csv");
+    fs::write(&good, "id\n00501\n").unwrap();
+    fs::write(temp.0.join("Bad.json"), r#"[{"x":1},{"x":"abc"}]"#).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check_error = |stderr: &[u8]| {
+        let text = String::from_utf8_lossy(stderr);
+        for detail in ["Bad.json", "field \"x\"", "Integer", "String"] {
+            assert!(text.contains(detail), "{text}");
+        }
+    };
+    let scan = run(&["--scan"]);
+    assert!(scan.status.success());
+    assert!(String::from_utf8_lossy(&scan.stdout).contains("Good"));
+    check_error(&scan.stderr);
+    let query = run(&["-q", "Good"]);
+    assert!(query.status.success());
+    let rows: Value = serde_json::from_slice(&query.stdout).unwrap();
+    assert_eq!(rows, json!([{"id":"00501"}]));
+    check_error(&query.stderr);
+    for statement in ["Bad", "Good | join Bad [b] on b.x == 1"] {
+        let query = run(&["-q", statement]);
+        assert!(!query.status.success());
+        assert!(query.stdout.is_empty());
+        check_error(&query.stderr);
+        assert!(
+            String::from_utf8_lossy(&query.stderr)
+                .lines()
+                .last()
+                .unwrap()
+                .contains("incompatible JSON types")
+        );
+    }
+
+    fs::remove_file(good).unwrap();
+    let scan = run(&["--scan"]);
+    assert!(scan.status.success());
+    assert!(scan.stdout.is_empty());
+    check_error(&scan.stderr);
+    let query = run(&["-q", "Bad"]);
+    assert!(!query.status.success());
+    check_error(&query.stderr);
+}
+
+#[test]
+fn ordered_collect_prunes_by_selected_composite_keys_without_changing_lists() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES (7,2,1,10), (3,1,1,2), (6,4,1,10),
+               (1,1,1,10), (5,1,NULL,10), (4,1,2,10), (2,1,1,10))
+               h(rowId, hotel, region, ceiling)) TO {} (FORMAT PARQUET);
+         COPY (SELECT * FROM (VALUES (1,1,2,2), (2,1,1,1), (1,1,1,4),
+               (1,1,1,2), (1,1,1,2), (1,2,3,2), (1,NULL,1,2))
+               b(hotel, region, booking, nights)) TO {} (FORMAT PARQUET);",
+            quote(&temp.0.join("Hotel.parquet")),
+            quote(&temp.0.join("Booking.parquet"))
+        ))
+        .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (predicate, pruned) in [
+        (
+            "hotel == h.hotel and h.region == region and nights < h.ceiling",
+            true,
+        ),
+        (
+            "hotel == h.hotel and h.region == region and nights + 1 < h.ceiling",
+            false,
+        ),
+        ("hotel == h.hotel or h.region == region", false),
+    ] {
+        let collect = format!(
+            "{{ rowId, stays: collect(Booking | filter {predicate} {{ booking, nights }} | order by booking) }}"
+        );
+        let query = format!("Hotel [h] | order by rowId | limit 6 {collect}");
+        let baseline = format!("Hotel [h] {collect} | order by rowId | limit 6");
+        let plan = db.plan(&query).unwrap();
+        assert_eq!(db.sql(&plan).unwrap().contains("EXISTS (SELECT 1"), pruned);
+        assert_eq!(
+            bag(db.execute(&plan).unwrap()),
+            bag(db.run(&baseline).unwrap())
+        );
+    }
+    let rows = db.run("Hotel [h] | order by rowId | limit 6 { rowId, stays: collect(Booking | filter hotel == h.hotel and h.region == region and nights < h.ceiling { booking, nights } | order by booking) }").unwrap();
+    assert_eq!(
+        bag(rows),
+        bag(vec![
+            json!({"rowId":1,"stays":[{"booking":1,"nights":2},{"booking":1,"nights":2},{"booking":1,"nights":4},{"booking":2,"nights":2}]}),
+            json!({"rowId":2,"stays":[{"booking":1,"nights":2},{"booking":1,"nights":2},{"booking":1,"nights":4},{"booking":2,"nights":2}]}),
+            json!({"rowId":3,"stays":[]}),
+            json!({"rowId":4,"stays":[{"booking":3,"nights":2}]}),
+            json!({"rowId":5,"stays":[]}),
+            json!({"rowId":6,"stays":[]}),
+        ])
+    );
+}
+
+#[test]
+fn checked_parquet_arithmetic_filters_match_and_report_each_bound() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    for (table, id) in [
+        ("T", "6"),
+        ("High", "9223372036854775807"),
+        ("Low", "-9223372036854775808"),
+    ] {
+        connection.execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES (5::BIGINT), ('{id}'::BIGINT), (NULL::BIGINT)) r(id)) TO {} (FORMAT PARQUET)",
+            quote(&temp.0.join(format!("{table}.parquet")))
+        )).unwrap();
+    }
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(&db, "T | filter id + 1 == 6", r#"[{"id":5}]"#);
+    for (table, comparison) in [("High", "id + 1 == 6"), ("Low", "id - 1 == 4")] {
+        let error = db
+            .run(&format!("{table} | filter {comparison}"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Overflow in Integer arithmetic"),
+            "{error}"
+        );
+        assert_exact_rows(
+            &db,
+            &format!("{table} | filter id == 5 and {comparison}"),
+            r#"[{"id":5}]"#,
+        );
+    }
+}
+
+#[test]
+fn cli_warns_once_for_orders_lost_after_top_n_and_final_sort_restores_order() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT i AS id FROM range(10000) r(i)) TO {} (FORMAT PARQUET);
+         COPY (SELECT i % 10000 AS hotelId FROM range(1000000) r(i)) TO {} (FORMAT PARQUET);",
+            quote(&temp.0.join("Hotel.parquet")),
+            quote(&temp.0.join("Booking.parquet")),
+        ))
+        .unwrap();
+    let top = "Hotel | order by id desc | limit 5";
+    let join = "| join Booking [b] on b.hotelId == id { id }";
+    let descending: Vec<_> = (9995..10000).rev().flat_map(|id| [id; 100]).collect();
+    for (query, warned, mut expected, ordered) in [
+        (top.to_owned(), false, (9995..10000).rev().collect(), true),
+        (format!("{top} {join}"), true, descending.clone(), false),
+        (
+            format!("{top} {join} | order by id desc"),
+            false,
+            descending,
+            true,
+        ),
+        (
+            format!("{top} | filter id < 9999"),
+            true,
+            (9995..9999).collect(),
+            false,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(["-q", &query])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{query}: {stderr}");
+        assert_eq!(
+            stderr.matches("intermediate order by").count(),
+            usize::from(warned),
+            "{query}: {stderr}"
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|row| row["id"].as_i64().unwrap()).collect();
+        if !ordered {
+            expected.sort_unstable();
+            ids.sort_unstable();
+        }
+        assert_eq!(ids, expected, "{query}");
+    }
+}
+
+#[test]
+fn csv_decimal_precision_diagnostic_suggests_explicit_float_sidecar() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("T.csv"), "x\n0.30000000000000004\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let error = db.run("T").unwrap_err().to_string();
+    assert!(
+        error.contains("without loss")
+            && error.contains("Float")
+            && error.contains("schema sidecar"),
+        "{error}"
+    );
+    fs::write(temp.0.join("T.schema.json"), r#"{"x":"Float"}"#).unwrap();
+    assert_exact_rows(
+        &Database::open_folder(&temp.0).unwrap(),
+        "T",
+        r#"[{"x":0.30000000000000004}]"#,
+    );
+}

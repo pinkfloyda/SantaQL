@@ -18,7 +18,9 @@ use serde::ser::{SerializeSeq, Serializer as _};
 use serde_json::Value;
 
 use crate::{
-    Error, Result, compile, error,
+    Error, Result,
+    bind::compile_with_unavailable,
+    error,
     plan::{Catalog, Field, Kind, Plan, Schema, TimestampPrecision, Type},
 };
 
@@ -30,9 +32,11 @@ pub struct Database {
     connection: Connection,
     sources: BTreeMap<String, Source>,
     catalog: Catalog,
+    unavailable: BTreeMap<String, Error>,
 }
 
 struct Source {
+    path: PathBuf,
     reader: Reader,
     decimal_input: DecimalInput,
     inline_scan: bool,
@@ -40,8 +44,11 @@ struct Source {
 
 enum Reader {
     Fixed(String),
+    JsonTokens {
+        reader: String,
+        check_integer: bool,
+    },
     Csv {
-        path: PathBuf,
         stamp: Option<(u64, SystemTime)>,
         fixed: String,
         fallback: String,
@@ -53,16 +60,15 @@ enum Reader {
 impl Source {
     fn reader(&self) -> (&str, Option<&BTreeSet<String>>) {
         match &self.reader {
-            Reader::Fixed(sql) => (sql, None),
+            Reader::Fixed(sql) | Reader::JsonTokens { reader: sql, .. } => (sql, None),
             Reader::Csv {
-                path,
                 stamp,
                 fixed,
                 fallback,
                 sampled,
                 inferred_numbers,
             } => {
-                if stamp.is_some() && csv_stamp(path) == *stamp {
+                if stamp.is_some() && csv_stamp(&self.path) == *stamp {
                     (fixed, sampled.then_some(inferred_numbers))
                 } else {
                     (fallback, Some(inferred_numbers))
@@ -81,8 +87,9 @@ fn csv_stamp(path: &Path) -> Option<(u64, SystemTime)> {
 enum DecimalInput {
     /// The reader already returns the declared Decimal type.
     Declared,
-    /// Preserve the original CSV spelling until representability is checked.
+    /// Preserve the source spelling until representability is checked.
     Text,
+    Csv,
     /// Check the physical numeric value read from Parquet.
     Native,
 }
@@ -90,6 +97,7 @@ enum DecimalInput {
 enum RegistrationError {
     Invalid(Error),
     UnsupportedParquetSchema(Error),
+    InvalidJsonSchema(Error),
 }
 
 impl From<Error> for RegistrationError {
@@ -101,7 +109,9 @@ impl From<Error> for RegistrationError {
 impl RegistrationError {
     fn into_error(self) -> Error {
         match self {
-            Self::Invalid(error) | Self::UnsupportedParquetSchema(error) => error,
+            Self::Invalid(error)
+            | Self::UnsupportedParquetSchema(error)
+            | Self::InvalidJsonSchema(error) => error,
         }
     }
 }
@@ -116,6 +126,7 @@ impl Database {
             connection,
             sources: BTreeMap::new(),
             catalog: Catalog::new(),
+            unavailable: BTreeMap::new(),
         })
     }
 
@@ -129,7 +140,7 @@ impl Database {
         Self::load_folder(path.as_ref(), sample, false).map(|(database, _)| database)
     }
 
-    /// Load usable sources and report Parquet files whose schemas cannot be represented.
+    /// Load usable sources and report JSON or Parquet files with unusable schemas.
     /// Other errors, including duplicate source names, still stop the load.
     pub fn open_folder_skipping_unsupported(
         path: impl AsRef<Path>,
@@ -184,6 +195,10 @@ impl Database {
                 Err(RegistrationError::UnsupportedParquetSchema(error)) if skip_unsupported => {
                     warnings.push(error)
                 }
+                Err(RegistrationError::InvalidJsonSchema(error)) if skip_unsupported => {
+                    warnings.push(Error(error.0.clone()));
+                    database.unavailable.insert(name.into(), error);
+                }
                 Err(error) => return Err(error.into_error()),
             }
         }
@@ -207,8 +222,13 @@ impl Database {
     ) -> Result<()> {
         let format = Format::of(path)
             .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
-        self.register(name, path, format, sample)
-            .map_err(RegistrationError::into_error)
+        match self.register(name, path, format, sample) {
+            Err(RegistrationError::InvalidJsonSchema(error)) => {
+                self.unavailable.insert(name.into(), Error(error.0.clone()));
+                Err(error)
+            }
+            result => result.map_err(RegistrationError::into_error),
+        }
     }
 
     fn register(
@@ -233,7 +253,7 @@ impl Database {
         let (reader, schema, decimal_input, inline_scan) = match format {
             Format::Csv => {
                 let (reader, schema) = self.csv_source(&path, &filename, sample)?;
-                (reader, schema, DecimalInput::Text, false)
+                (reader, schema, DecimalInput::Csv, false)
             }
             Format::Parquet => {
                 let reader = format!("read_parquet({filename})");
@@ -246,30 +266,44 @@ impl Database {
                 )
             }
             Format::Json => {
-                let schema = json_schema::read(&path, sample)?;
-                validate_schema(&schema)?;
-                let columns = schema
+                let (schema, sampled) = json_schema::read(&path, sample)?;
+                validate_schema(&schema).map_err(|error| {
+                    RegistrationError::InvalidJsonSchema(Error(format!("{path_text}: {error}")))
+                })?;
+                let reader = if schema
                     .iter()
-                    .map(|field| {
-                        format!(
-                            "{}: {}",
-                            sql::string(&field.name),
-                            sql::string(&sql::data_type(&field.ty))
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let source = format!(
-                    "read_json({filename}, columns = {{{}}}, records = true)",
-                    columns.join(", ")
-                );
-                (Reader::Fixed(source), schema, DecimalInput::Declared, false)
+                    .any(|field| sql::json_needs_tokens(&field.ty, sampled))
+                {
+                    Reader::JsonTokens {
+                        reader: sql::json_token_reader(&filename, path_text),
+                        check_integer: sampled,
+                    }
+                } else {
+                    let columns = schema
+                        .iter()
+                        .map(|field| {
+                            format!(
+                                "{}: {}",
+                                sql::string(&field.name),
+                                sql::string(&sql::data_type(&field.ty))
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    Reader::Fixed(format!(
+                        "read_json({filename}, columns = {{{}}}, records = true)",
+                        columns.join(", ")
+                    ))
+                };
+                (reader, schema, DecimalInput::Declared, false)
             }
         };
         validate_schema(&schema)?;
+        self.unavailable.remove(name);
         self.catalog.insert(name.into(), schema);
         self.sources.insert(
             name.into(),
             Source {
+                path,
                 reader,
                 decimal_input,
                 inline_scan,
@@ -414,7 +448,6 @@ impl Database {
         );
         Ok((
             Reader::Csv {
-                path: path.to_owned(),
                 stamp,
                 fixed,
                 fallback,
@@ -459,7 +492,7 @@ impl Database {
     }
 
     pub fn plan(&self, query: &str) -> Result<Plan> {
-        compile(query, &self.catalog)
+        compile_with_unavailable(query, &self.catalog, &self.unavailable)
     }
 
     pub fn sql(&self, plan: &Plan) -> Result<String> {

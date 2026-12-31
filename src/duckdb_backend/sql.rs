@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{Error, Result, plan::*};
 
-use super::{DecimalInput, Source, decimal_text_fits};
+use super::{DecimalInput, Reader, Source, decimal_text_fits};
 
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -10,6 +10,28 @@ pub(super) fn ident(name: &str) -> String {
 
 pub(super) fn string(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
+}
+
+pub(super) fn json_needs_tokens(ty: &Type, check_integer: bool) -> bool {
+    contains_kind(ty, &Kind::Decimal) || check_integer && contains_kind(ty, &Kind::Integer)
+}
+
+pub(super) fn json_token_reader(filename: &str, path: &str) -> String {
+    // The raw reader keeps each record's original bytes. Tokenize the row
+    // before JSON extraction can parse its numbers as Double. Entire JSON
+    // strings, including escapes, match before the numeric alternative.
+    let number = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
+    let tokens = string(&format!(r#""(?:[^"\\]|\\.)*"|{number}|[^"0-9-]+|."#));
+    let number = string(&format!("^(?:{number})$"));
+    let row_error = string(&format!("{path}: a relation requires JSON objects as rows"));
+    format!(
+        "(SELECT json AS raw, CAST(array_to_string(
+            list_transform(regexp_extract_all(CAST(json AS VARCHAR), {tokens}),
+                lambda token: CASE WHEN regexp_full_match(token, {number})
+                                   THEN '\"' || token || '\"' ELSE token END), '') AS JSON) AS exact
+          FROM read_json_objects({filename})
+          WHERE CASE WHEN json_type(json) = 'OBJECT' THEN true ELSE error({row_error}) END)"
+    )
 }
 
 pub(super) fn data_type(ty: &Type) -> String {
@@ -114,6 +136,8 @@ struct Scope<'a> {
     refs: BTreeMap<Binding, Reference<'a>>,
     nested: bool,
     guards: Vec<String>,
+    top_n: Option<(Binding, String)>,
+    collect_filter: Option<(Binding, String)>,
 }
 
 impl Scope<'_> {
@@ -291,7 +315,16 @@ impl Translator<'_> {
                     .map(|field| {
                         let column = ident(&field.name);
                         let value = format!("q.{column}");
-                        let value = if inline {
+                        let value = if let Reader::JsonTokens { check_integer, .. } = &source.reader {
+                            let path = format!("{}: {}", source.path.display(), field.name);
+                            self.json_scan_value(
+                                &json_child("q.raw", &field.name),
+                                &json_child("q.exact", &field.name),
+                                &field.ty,
+                                *check_integer,
+                                &path,
+                            )
+                        } else if inline {
                             cast(&value, &field.ty)
                         } else {
                             let path = format!("{name}.{}", field.name);
@@ -300,6 +333,14 @@ impl Translator<'_> {
                                 // A sample or an earlier file version may have
                                 // missed padded identifiers. Check the raw text.
                                 let message = string(&format!("{path}: CSV value has leading zeros; declare this column as String in its schema sidecar"));
+                                let converted = if field.ty.kind == Kind::Integer {
+                                    checked_sampled_integer(
+                                        &value,
+                                        &format!("{}: {}", source.path.display(), field.name),
+                                    )
+                                } else {
+                                    converted
+                                };
                                 format!("CASE WHEN regexp_matches({value}, '^[[:space:]]*[+-]?0[0-9]') THEN error({message}) ELSE {converted} END")
                             } else {
                                 converted
@@ -332,11 +373,24 @@ impl Translator<'_> {
                         && matches!(input.node, Relation::Scan(_))
                         && simple_filter(predicate, &[(*row, &input.schema)], outer));
                 let condition = self.condition(predicate, &scope, direct)?;
+                let condition = match &outer.collect_filter {
+                    Some((binding, constraint)) if binding == row => {
+                        format!("({condition}) AND {constraint}")
+                    }
+                    _ => condition,
+                };
                 format!("SELECT {q}.* FROM {relation} AS {q} WHERE {condition}")
             }
             Relation::Project { input, row, fields } => {
                 let relation = self.relation(input, outer)?;
-                let (q, scope) = row_scope(outer, *row, &input.schema);
+                let (q, mut scope) = row_scope(outer, *row, &input.schema);
+                if outer.refs.is_empty()
+                    && matches!(input.node, Relation::Order { limit: Some(_), .. })
+                {
+                    // A top-level Order is already a materialized stage. Reuse
+                    // those selected rows when pruning an ordered collect.
+                    scope.top_n = Some((*row, relation.clone()));
+                }
                 let fields = self.fields(fields, &scope, " AS ")?;
                 format!("SELECT {fields} FROM {relation} AS {q}")
             }
@@ -472,6 +526,55 @@ impl Translator<'_> {
         }
     }
 
+    fn ordered_collect_input(
+        &mut self,
+        ordered: &Plan,
+        input: &Plan,
+        scope: &Scope<'_>,
+    ) -> Result<String> {
+        let filter = match &input.node {
+            Relation::Project { input, .. } => input,
+            _ => input,
+        };
+        if let Some((parent_binding, parents)) = &scope.top_n
+            && let Relation::Filter {
+                input: children,
+                row,
+                predicate,
+            } = &filter.node
+            && self.inline_scan(children)
+            && self.inline_stage(ordered, scope)
+        {
+            let mut keys = Vec::new();
+            collect_equality_keys(predicate, *row, *parent_binding, &mut keys);
+            if !keys.is_empty() {
+                let conditions = keys
+                    .into_iter()
+                    .map(|(child, parent)| {
+                        format!(
+                            "santa_row_{}.{} = selected_parent.{}",
+                            row.0,
+                            ident(child),
+                            ident(parent)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                // The semijoin only prunes children. The original correlation
+                // still determines each list, including duplicate parents.
+                let mut scope = scope.clone();
+                scope.collect_filter = Some((
+                    *row,
+                    format!(
+                        "EXISTS (SELECT 1 FROM {parents} AS selected_parent WHERE {conditions})"
+                    ),
+                ));
+                return self.relation(input, &scope);
+            }
+        }
+        self.relation(input, scope)
+    }
+
     fn condition(&mut self, expr: &Expr, scope: &Scope<'_>, inline: bool) -> Result<String> {
         if inline {
             // WHERE and ON already discard false and null.
@@ -525,6 +628,65 @@ impl Translator<'_> {
             }
             _ => unreachable!("only Decimal and collections containing Decimal are checked"),
         }
+    }
+
+    fn json_scan_value(
+        &mut self,
+        raw: &str,
+        exact: &str,
+        ty: &Type,
+        check_integer: bool,
+        path: &str,
+    ) -> String {
+        if !json_needs_tokens(ty, check_integer) {
+            let structure = string(&json_structure(ty).to_string());
+            return format!("json_transform_strict({raw}, {structure})");
+        }
+        let value = format!("json_extract_string({exact}, '$')");
+        let (expected, converted) = match &ty.kind {
+            Kind::Integer => return checked_sampled_integer(&value, path),
+            Kind::Decimal => return checked_decimal(&value, DecimalInput::Text, path),
+            Kind::List(element) => {
+                let item = self.local();
+                let mapped = self.json_scan_value(
+                    &format!("{item}[1]"),
+                    &format!("{item}[2]"),
+                    element,
+                    check_integer,
+                    &format!("{path}[]"),
+                );
+                (
+                    "ARRAY",
+                    format!(
+                        "list_transform(list_zip(json_extract({raw}, '$[*]'), json_extract({exact}, '$[*]')),
+                            lambda {item}: {mapped})"
+                    ),
+                )
+            }
+            Kind::Object(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|field| {
+                        let value = self.json_scan_value(
+                            &json_child(raw, &field.name),
+                            &json_child(exact, &field.name),
+                            &field.ty,
+                            check_integer,
+                            &format!("{path}.{}", field.name),
+                        );
+                        format!("{} := {value}", ident(&field.name))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ("OBJECT", format!("struct_pack({fields})"))
+            }
+            _ => unreachable!("only exact numeric types and their containers require JSON tokens"),
+        };
+        let message = string(&format!("{path}: expected JSON {expected}"));
+        format!(
+            "CASE WHEN {raw} IS NULL OR json_type({raw}) = 'NULL' THEN NULL
+                  WHEN json_type({raw}) = '{expected}' THEN {converted} ELSE error({message}) END"
+        )
     }
 
     fn order(
@@ -596,6 +758,16 @@ impl Translator<'_> {
         let call = match aggregate.function {
             Aggregate::Count => format!("count({argument})"),
             Aggregate::Sum => format!("sum({argument})"),
+            Aggregate::Avg if aggregate.ty.kind == Kind::Decimal => {
+                let scale = numeric_scale(&aggregate.argument.as_ref().unwrap().ty);
+                let units = integer_units(&argument, scale);
+                self.decimal_ratio(
+                    &format!("sum(CAST({units} AS BIGNUM))"),
+                    &format!("count({argument})"),
+                    9 - scale,
+                    "average",
+                )
+            }
             Aggregate::Avg => format!("avg({argument})"),
             Aggregate::Min => format!("min({argument})"),
             Aggregate::Max => format!("max({argument})"),
@@ -652,7 +824,7 @@ impl Translator<'_> {
                 {
                     // Ordering a derived relation does not order ARRAY's
                     // elements after DuckDB decorrelates the subquery.
-                    let relation = self.relation(input, scope)?;
+                    let relation = self.ordered_collect_input(plan, input, scope)?;
                     let (alias, scope) = row_scope(scope, *row, &input.schema);
                     let record = row_struct(&alias, &input.schema);
                     let suffix = self.order_suffix(&input.schema, keys, *limit, &alias, &scope)?;
@@ -734,7 +906,28 @@ impl Translator<'_> {
                 } else {
                     right_sql
                 };
-                self.binary(*operator, &left_sql, &right_sql, &expr.ty)
+                if *operator == Binary::Div && expr.ty.kind == Kind::Decimal {
+                    let left_scale = numeric_scale(&left.ty);
+                    let right_scale = numeric_scale(&right.ty);
+                    self.decimal_ratio(
+                        &integer_units(&left_sql, left_scale),
+                        &integer_units(&right_sql, right_scale),
+                        9 + right_scale - left_scale,
+                        "division",
+                    )
+                } else {
+                    let cheap_operands = |value: &Expr| {
+                        matches!(value.node, Expression::Literal(_))
+                            || direct_field(value, &[], scope)
+                    };
+                    self.binary(
+                        *operator,
+                        &left_sql,
+                        &right_sql,
+                        &expr.ty,
+                        cheap_operands(left) && cheap_operands(right),
+                    )
+                }
             }
             Expression::Object(fields) => {
                 format!("struct_pack({})", self.fields(fields, scope, ":=")?)
@@ -803,7 +996,108 @@ impl Translator<'_> {
         })
     }
 
-    fn binary(&mut self, operator: Binary, left: &str, right: &str, ty: &Type) -> String {
+    fn decimal_ratio(
+        &mut self,
+        numerator: &str,
+        denominator: &str,
+        extra_digits: usize,
+        operation: &str,
+    ) -> String {
+        let ratio = self.local();
+        let divisor = self.local();
+        let state = self.local();
+        let digit = self.local();
+        let candidate = self.local();
+        let adjustment = self.local();
+        let trial = self.local();
+        let selected = self.local();
+        let result = self.local();
+        let rounded = self.local();
+        let padded = self.local();
+        let dividend = format!("ltrim({ratio}.n, '-')");
+        let sign = format!(
+            "CASE WHEN starts_with({ratio}.n, '-') <> starts_with({ratio}.d, '-') THEN '-' ELSE '' END"
+        );
+        let overflow = string(&format!("Overflow in Decimal {operation}"));
+
+        // In long division, candidate q is possible when 10*r + digit >= q*d.
+        // Split d at its last digit to compute ceil((q*d - digit)/10) without
+        // overflowing unsigned 128 bits. After subtracting the threshold from
+        // r, the resulting remainder also fits.
+        let trials = format!(
+            "list_transform(range(0, 10), lambda {candidate}: {})",
+            bind_value(
+                &adjustment,
+                &format!(
+                    "{candidate}::UHUGEINT * ({state}.divisor % 10::UHUGEINT)
+                     + 9::UHUGEINT - {digit}.quotient::UHUGEINT"
+                ),
+                &format!(
+                    "struct_pack(q := {candidate}, adjustment := {adjustment},
+                                 threshold := {candidate}::UHUGEINT * ({state}.divisor // 10::UHUGEINT)
+                                              + {adjustment} // 10::UHUGEINT)"
+                ),
+            ),
+        );
+        let step = bind_value(
+            &selected,
+            &format!(
+                "list_last(list_filter({trials}, lambda {trial}: {trial}.threshold <= {state}.remainder))"
+            ),
+            &format!(
+                "struct_pack(quotient := {state}.quotient || {selected}.q::VARCHAR,
+                             remainder := ({state}.remainder - {selected}.threshold) * 10::UHUGEINT
+                                          + (9::UHUGEINT - {selected}.adjustment % 10::UHUGEINT),
+                             divisor := {state}.divisor)"
+            ),
+        );
+        let divide = format!(
+            "list_reduce(
+                list_transform(string_split({dividend} || repeat('0', {extra_digits}), ''),
+                    lambda {digit}: struct_pack(quotient := {digit}, remainder := 0::UHUGEINT, divisor := 0::UHUGEINT)),
+                lambda {state}, {digit}: {step}, struct_pack(quotient := '', remainder := 0::UHUGEINT, divisor := {divisor}))"
+        );
+        // Round the unsigned result once with ties away from zero. The divisor
+        // comes from a signed integer, so doubling the remainder fits UHUGEINT.
+        let round = format!(
+            "CAST(TRY(TRY_CAST({result}.quotient AS UHUGEINT) +
+                CASE WHEN {result}.remainder * 2::UHUGEINT >= {divisor}
+                     THEN 1::UHUGEINT ELSE 0::UHUGEINT END) AS VARCHAR)"
+        );
+        let decimal = bind_value(
+            &padded,
+            &format!("lpad({rounded}, greatest(length({rounded}), 10)::INTEGER, '0')"),
+            &format!(
+                "coalesce(TRY_CAST(({sign}) || left({padded}, -9) || '.' || right({padded}, 9)
+                                  AS DECIMAL(38,9)), error({overflow}))"
+            ),
+        );
+        let quotient = bind_value(
+            &divisor,
+            &format!("CAST(ltrim({ratio}.d, '-') AS UHUGEINT)"),
+            &bind_value(&result, &divide, &bind_value(&rounded, &round, &decimal)),
+        );
+        bind_value(
+            &ratio,
+            &format!(
+                "struct_pack(n := CAST({numerator} AS VARCHAR), d := CAST({denominator} AS VARCHAR))"
+            ),
+            &format!(
+                "CASE WHEN {ratio}.n IS NULL OR {ratio}.d IS NULL THEN NULL
+                      WHEN ltrim({ratio}.d, '0-') = '' THEN error('division by zero')
+                      ELSE {quotient} END"
+            ),
+        )
+    }
+
+    fn binary(
+        &mut self,
+        operator: Binary,
+        left: &str,
+        right: &str,
+        ty: &Type,
+        cheap_operands: bool,
+    ) -> String {
         use Binary::*;
         let symbol = match operator {
             And | Or => unreachable!("short-circuit expressions bind the right operand separately"),
@@ -841,9 +1135,11 @@ impl Translator<'_> {
             Ge => ">=",
         };
         if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::Integer {
-            return self.checked_integer(&format!(
-                "(CAST({left} AS HUGEINT) {symbol} CAST({right} AS HUGEINT))"
-            ));
+            let wide = format!("(CAST({left} AS HUGEINT) {symbol} CAST({right} AS HUGEINT))");
+            if cheap_operands {
+                return integer_range_check(&wide);
+            }
+            return self.checked_integer(&wide);
         }
         if matches!(operator, Add | Sub | Mul) && ty.kind == Kind::WideInteger {
             return self.checked_wide_integer(left, right, symbol);
@@ -861,15 +1157,7 @@ impl Translator<'_> {
 
     fn checked_integer(&mut self, wide: &str) -> String {
         let local = self.local();
-        // DuckDB can algebraically simplify a comparison containing integer
-        // arithmetic. Make overflow an explicit error before comparing the result.
-        format!(
-            "(list_transform([{wide}], lambda {local}: \
-             CASE WHEN {local} < {} OR {local} > {} THEN error('Overflow in Integer arithmetic') \
-             ELSE CAST({local} AS BIGINT) END))[1]",
-            i64::MIN,
-            i64::MAX,
-        )
+        bind_value(&local, wide, &integer_range_check(&local))
     }
 
     fn checked_wide_integer(&mut self, left: &str, right: &str, operator: &str) -> String {
@@ -920,6 +1208,52 @@ impl Translator<'_> {
     }
 }
 
+fn bind_value(name: &str, value: &str, body: &str) -> String {
+    format!("(list_transform([{value}], lambda {name}: {body}))[1]")
+}
+
+fn integer_range_check(wide: &str) -> String {
+    // A narrowing cast alone lets DuckDB rewrite a comparison and skip overflow.
+    // Keep the explicit check around the widened arithmetic result.
+    format!(
+        "CASE WHEN {wide} NOT BETWEEN {} AND {} THEN error('Overflow in Integer arithmetic')
+              ELSE CAST({wide} AS BIGINT) END",
+        i64::MIN,
+        i64::MAX,
+    )
+}
+
+fn numeric_scale(ty: &Type) -> usize {
+    if ty.kind == Kind::Decimal { 9 } else { 0 }
+}
+
+fn integer_units(value: &str, scale: usize) -> String {
+    let text = format!("CAST({value} AS VARCHAR)");
+    if scale == 0 {
+        text
+    } else {
+        format!("replace({text}, '.', '')")
+    }
+}
+
+fn json_child(value: &str, field: &str) -> String {
+    let pointer = format!("/{}", field.replace('~', "~0").replace('/', "~1"));
+    format!("json_extract({value}, {})", string(&pointer))
+}
+
+fn json_structure(ty: &Type) -> serde_json::Value {
+    match &ty.kind {
+        Kind::List(element) => serde_json::Value::Array(vec![json_structure(element)]),
+        Kind::Object(fields) if !fields.is_empty() => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|field| (field.name.clone(), json_structure(&field.ty)))
+                .collect(),
+        ),
+        _ => serde_json::Value::String(data_type(ty)),
+    }
+}
+
 fn contains_kind(ty: &Type, target: &Kind) -> bool {
     match &ty.kind {
         Kind::List(element) => contains_kind(element, target),
@@ -928,11 +1262,47 @@ fn contains_kind(ty: &Type, target: &Kind) -> bool {
     }
 }
 
-fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -> bool {
-    let Expression::Field(input, name) = &value.node else {
-        return false;
+fn collect_equality_keys<'a>(
+    expr: &'a Expr,
+    child: Binding,
+    parent: Binding,
+    keys: &mut Vec<(&'a str, &'a str)>,
+) {
+    let Expression::Binary(operator, left, right) = &expr.node else {
+        return;
     };
-    let Expression::Ref(id) = input.node else {
+    match operator {
+        Binary::And => {
+            collect_equality_keys(left, child, parent, keys);
+            collect_equality_keys(right, child, parent, keys);
+        }
+        Binary::Eq if left.ty.kind == right.ty.kind => {
+            if let (Some((left_row, left_field, _)), Some((right_row, right_field, _))) =
+                (row_field(left), row_field(right))
+            {
+                if (left_row, right_row) == (child, parent) {
+                    keys.push((left_field, right_field));
+                } else if (left_row, right_row) == (parent, child) {
+                    keys.push((right_field, left_field));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn row_field(value: &Expr) -> Option<(Binding, &str, &Type)> {
+    let Expression::Field(input, field) = &value.node else {
+        return None;
+    };
+    let Expression::Ref(binding) = input.node else {
+        return None;
+    };
+    Some((binding, field, &input.ty))
+}
+
+fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -> bool {
+    let Some((id, name, receiver)) = row_field(value) else {
         return false;
     };
     let schema = rows
@@ -941,7 +1311,7 @@ fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -
         .map(|(_, schema)| *schema)
         .or_else(|| match outer.refs.get(&id) {
             Some(Reference::Row(_, schema)) => Some(*schema),
-            Some(Reference::Value(_)) => match &input.ty.kind {
+            Some(Reference::Value(_)) => match &receiver.kind {
                 Kind::Object(fields) => Some(fields.as_slice()),
                 _ => None,
             },
@@ -950,7 +1320,7 @@ fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -
     schema.is_some_and(|fields| {
         fields
             .iter()
-            .any(|field| field.name == *name && field.ty.kind == value.ty.kind)
+            .any(|field| field.name == name && field.ty.kind == value.ty.kind)
     })
 }
 
@@ -992,26 +1362,47 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     // extra rounding in DuckDB's direct float-to-Decimal conversion.
     let text = format!("trim(CAST({value} AS VARCHAR))");
     let decimal = format!("TRY_CAST({text} AS DECIMAL(38,9))");
-    let exact = if input == DecimalInput::Text {
-        // After removing trailing zeros, the exponent must bring the last
-        // significant digit within the nine supported fractional places.
-        let pattern = string(r"^[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$");
-        let whole = format!("regexp_extract({text}, {pattern}, 1)");
-        let fraction = format!("regexp_extract({text}, {pattern}, 2)");
-        let digits = format!("rtrim({whole} || {fraction}, '0')");
-        let exponent = format!("regexp_extract({text}, {pattern}, 3)");
-        let exponent =
-            format!("TRY_CAST(COALESCE(NULLIF({exponent}, ''), '0') AS BIGINT)::HUGEINT");
-        format!(
-            "regexp_full_match({text}, {pattern}) AND ({digits} = '' OR length({digits}) - length({whole}) - {exponent} <= 9)"
-        )
+    let exact = if matches!(input, DecimalInput::Text | DecimalInput::Csv) {
+        text_fits_scale(&text, 9)
     } else {
         format!("TRY(cast_to_type({decimal}, {value})) = {value}")
     };
+    let hint = if input == DecimalInput::Csv {
+        "; declare this column as Float in its schema sidecar if approximation is intended"
+    } else {
+        ""
+    };
     let message = string(&format!(
-        "{path}: value cannot be represented without loss as Decimal(38,9)"
+        "{path}: value cannot be represented without loss as Decimal(38,9){hint}"
     ));
     format!(
         "CASE WHEN {value} IS NULL THEN NULL WHEN {decimal} IS NOT NULL AND {exact} THEN {decimal} ELSE error({message}) END"
+    )
+}
+
+fn checked_sampled_integer(value: &str, path: &str) -> String {
+    let text = format!("trim({value})");
+    let exact = text_fits_scale(&text, 0);
+    let message = string(&format!(
+        "{path}: value cannot be represented without loss as Integer; use full inference or declare the field in a schema sidecar"
+    ));
+    format!(
+        "CASE WHEN {value} IS NULL THEN NULL
+              WHEN {exact} THEN coalesce(TRY_CAST(TRY_CAST({text} AS DECIMAL(38,9)) AS BIGINT), error({message}))
+              ELSE error({message}) END"
+    )
+}
+
+fn text_fits_scale(text: &str, scale: usize) -> String {
+    // After removing trailing zeros, the exponent must bring the last
+    // significant digit within the supported fractional places.
+    let pattern = string(r"^[+-]?([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$");
+    let whole = format!("regexp_extract({text}, {pattern}, 1)");
+    let fraction = format!("regexp_extract({text}, {pattern}, 2)");
+    let digits = format!("rtrim({whole} || {fraction}, '0')");
+    let exponent = format!("regexp_extract({text}, {pattern}, 3)");
+    let exponent = format!("TRY_CAST(COALESCE(NULLIF({exponent}, ''), '0') AS BIGINT)::HUGEINT");
+    format!(
+        "regexp_full_match({text}, {pattern}) AND ({digits} = '' OR length({digits}) - length({whole}) - {exponent} <= {scale})"
     )
 }

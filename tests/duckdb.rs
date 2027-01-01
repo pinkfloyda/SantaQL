@@ -3369,6 +3369,52 @@ fn csv_decimal_fast_path_matches_an_exact_oracle() {
 }
 
 #[test]
+fn json_integers_beyond_64_bits_infer_as_decimal_like_csv() {
+    let temp = TempDir::new();
+    for (file, body) in [
+        (
+            "T.json",
+            r#"[{"id":1,"n":12345678901234567890,"xs":[1,-9223372036854775809]},{"id":2,"n":5,"xs":[]}]"#,
+        ),
+        (
+            "T.jsonl",
+            "{\"id\":1,\"n\":12345678901234567890,\"xs\":[1,-9223372036854775809]}\n{\"id\":2,\"n\":5,\"xs\":[]}\n",
+        ),
+    ] {
+        fs::write(temp.0.join(file), body).unwrap();
+        for sample in [None, Some(1)] {
+            let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+            assert_exact_rows(
+                &db,
+                "T | order by id",
+                r#"[{"id":1,"n":12345678901234567890.000000000,"xs":[1.000000000,-9223372036854775809.000000000]},{"id":2,"n":5.000000000,"xs":[]}]"#,
+            );
+        }
+        fs::remove_file(temp.0.join(file)).unwrap();
+    }
+    // Integers never fall back to an approximate Float.
+    fs::write(
+        temp.0.join("T.json"),
+        r#"[{"n":100000000000000000000000000000}]"#,
+    )
+    .unwrap();
+    let error = Database::open_folder(&temp.0).err().unwrap().to_string();
+    assert!(
+        error.contains("T.json") && error.contains("String"),
+        "{error}"
+    );
+    // A sample that misses the large value reports it instead of rounding.
+    fs::write(
+        temp.0.join("T.json"),
+        r#"[{"n":1},{"n":12345678901234567890}]"#,
+    )
+    .unwrap();
+    let db = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
+    let error = db.run("T").unwrap_err().to_string();
+    assert!(error.contains("full inference"), "{error}");
+}
+
+#[test]
 fn csv_rejects_title_lines_above_a_delimited_header() {
     let temp = TempDir::new();
     let path = temp.0.join("T.csv");

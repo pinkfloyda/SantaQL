@@ -192,12 +192,16 @@ fn inferred(value: Value) -> Result<Type> {
                     Kind::Float
                 }
             } else {
-                text.parse::<i64>().map_err(|_| {
-                    Error(format!(
-                        "JSON integer {text} is outside the signed 64-bit range"
-                    ))
-                })?;
-                Kind::Integer
+                if text.parse::<i64>().is_ok() {
+                    Kind::Integer
+                } else if decimal_text_fits(&text) {
+                    Kind::Decimal
+                } else {
+                    // Float would silently round an identifier.
+                    return error(format!(
+                        "JSON integer {text} has too many digits for Decimal; declare the field as String or Float in a schema sidecar"
+                    ));
+                }
             }
         }
         Value::Array(values) => {

@@ -266,7 +266,7 @@ struct Translator<'a> {
     /// The SELECT of each materialized scan, by source name.
     scans: BTreeMap<String, String>,
     next_local: u32,
-    /// Field names that can affect the result. Other Parquet columns are not
+    /// Field names that can affect the result. Other columns are not
     /// converted, so a value SantaQL cannot represent there does no harm.
     used: BTreeSet<String>,
 }
@@ -366,7 +366,9 @@ impl Translator<'_> {
                     .map(|field| {
                         let column = ident(&field.name);
                         let value = format!("q.{column}");
-                        let value = if matches!(source.reader, Reader::Parquet { .. })
+                        // The plain JSON reader checks nested values for
+                        // duplicate keys only in the columns it reads.
+                        let value = if !matches!(source.reader, Reader::Fixed(_))
                             && !self.used.contains(&field.name)
                         {
                             cast("NULL", &field.ty)

@@ -635,7 +635,7 @@ impl Database {
             .collect();
         let column = |field: &Field, check_zeros: bool| {
             let physical = if matches!(field.ty.kind, Kind::Decimal | Kind::Timestamp(_))
-                || declared_integers.contains(&field.name)
+                || declared_names.contains(&field.name)
                 || check_zeros && inferred_numbers.contains(&field.name)
             {
                 "VARCHAR".into()

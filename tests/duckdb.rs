@@ -1372,7 +1372,7 @@ fn total_nested_collect_uses_an_equi_join_and_limits_parents_before_collecting()
     .unwrap();
     let db = Database::open_folder(&temp.0).unwrap();
     let error = db
-        .run("Hotel [h] { stays: collect(Invalid | filter hotelId == h.hotelId { hotelId }) }")
+        .run("Hotel [h] { stays: collect(Invalid | filter hotelId == h.hotelId { amount }) }")
         .unwrap_err();
     assert!(error.to_string().contains("without loss"), "{error}");
 }
@@ -1773,7 +1773,7 @@ fn sampled_or_replaced_csv_reports_missed_padding_before_numeric_conversion() {
     fs::write(&path, &contents).unwrap();
     let sampled = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
     for database in [&loaded, &sampled] {
-        let error = database.run("Codes { id }").unwrap_err();
+        let error = database.run("Codes { zip }").unwrap_err();
         assert!(
             error.to_string().contains("CSV value has leading zeros"),
             "{error}"
@@ -2685,7 +2685,7 @@ fn json_decimal_tokens_survive_nested_paths_escaped_strings_and_exponents() {
     let db = Database::open_folder(&temp.0).unwrap();
     assert_exact_rows(&db, query, expected);
     fs::write(&source, r#"[{"id":1,"objects":[{"~x/y":1e-12}]}]"#).unwrap();
-    let error = db.run("Nested { id }").unwrap_err().to_string();
+    let error = db.run("Nested").unwrap_err().to_string();
     assert!(
         error.contains("objects[].~x/y") && error.contains("without loss"),
         "{error}"
@@ -4711,6 +4711,48 @@ fn csv_comment_characters_below_the_header_are_data() {
     fs::write(&path, "id,amount\n1,5\n2,6\n3,7\n").unwrap();
     let error = db.run("T").unwrap_err().to_string();
     assert!(error.contains("comment lines"), "{error}");
+}
+
+#[test]
+fn unused_csv_and_json_columns_cannot_fail_a_query() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("B.csv"),
+        "id,long,when\n1,0.12345678901,2024-01-01\n2,3.5,oops\n",
+    )
+    .unwrap();
+    fs::write(temp.0.join("B.schema.json"), r#"{"when":"Date"}"#).unwrap();
+    fs::write(
+        temp.0.join("J.json"),
+        r#"[{"id":1,"long":0.5},{"id":2,"long":0.12345678901}]"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("J.schema.json"),
+        r#"{"id":"Integer","long":"Decimal"}"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for name in ["B", "J"] {
+        for (query, expected) in [
+            ("{ id } | order by id", r#"[{"id":1},{"id":2}]"#),
+            ("| stats { n: count() }", r#"[{"n":2}]"#),
+            ("| filter id > 1 { id }", r#"[{"id":2}]"#),
+        ] {
+            assert_exact_rows(&db, &format!("{name} {query}"), expected);
+        }
+        // Use in any stage still reports the value.
+        for query in [
+            "",
+            "| filter long > 1 { id }",
+            "| distinct { id }",
+            "| stats { n: count(long) }",
+            "{ long } | limit 0",
+        ] {
+            let error = db.run(&format!("{name} {query}")).unwrap_err().to_string();
+            assert!(error.contains("without loss"), "{name} {query}: {error}");
+        }
+    }
 }
 
 #[test]

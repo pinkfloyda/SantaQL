@@ -496,7 +496,7 @@ impl Database {
             .map(|field| field.name.clone())
             .collect();
         let column = |field: &Field, check_zeros: bool| {
-            let physical = if field.ty.kind == Kind::Decimal
+            let physical = if matches!(field.ty.kind, Kind::Decimal | Kind::Timestamp(_))
                 || declared_integers.contains(&field.name)
                 || check_zeros && inferred_numbers.contains(&field.name)
             {

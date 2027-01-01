@@ -3381,6 +3381,73 @@ fn materialized_equality_joins_use_hash_joins_and_match_brute_force() {
 }
 
 #[test]
+fn unzoned_timestamps_reject_utc_offsets() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("One.csv"), "id\n1\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for function in ["timestamp", "timestamp_ns"] {
+        for (text, valid) in [
+            ("2026-01-01T12:00:00", true),
+            ("2026-01-01T12:00:00Z", true),
+            ("2026-01-01T12:00:00+00:00", true),
+            ("2026-01-01T12:00:00.25", true),
+            ("2026-01-01", true),
+            ("2026-01-01T12:00:00+05:00", false),
+            ("2026-01-01 12:00:00-05", false),
+            ("2026-01-01T12:00:00.123456+00:30", false),
+        ] {
+            let result = db.run(&format!("One {{ t: {function}('{text}') }}"));
+            assert_eq!(result.is_ok(), valid, "{function}({text}): {result:?}");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("timestamp_tz"), "{error}");
+            }
+        }
+    }
+    assert!(
+        db.run("One { t: timestamp_tz('2026-01-01T12:00:00+05:00') }")
+            .is_ok()
+    );
+    for ty in ["Timestamp", "Timestamp(ns)"] {
+        fs::write(temp.0.join("C.schema.json"), format!(r#"{{"at":"{ty}"}}"#)).unwrap();
+        fs::write(
+            temp.0.join("J.schema.json"),
+            format!(r#"{{"at":"{ty}","o":{{"xs":["{ty}"]}}}}"#),
+        )
+        .unwrap();
+        for (at, valid) in [
+            ("2026-01-01T12:00:00", true),
+            ("2026-01-01T12:00:00Z", true),
+            ("2026-01-01T12:00:00+05:00", false),
+        ] {
+            fs::write(temp.0.join("C.csv"), format!("id,at\n1,{at}\n2,\n")).unwrap();
+            fs::write(
+                temp.0.join("J.json"),
+                format!(r#"[{{"at":null,"o":{{"xs":["{at}",null]}}}}]"#),
+            )
+            .unwrap();
+            let db = Database::open_folder(&temp.0).unwrap();
+            for (query, path) in [
+                ("C | order by id { at }", "C.csv: at"),
+                ("J { at: o.xs[0] }", "J.json: o.xs[]"),
+            ] {
+                match db.run(query) {
+                    Ok(rows) => {
+                        assert!(valid, "{ty} {query}: {rows:?}");
+                        assert_eq!(rows[0]["at"], "2026-01-01 12:00:00");
+                    }
+                    Err(error) => {
+                        assert!(
+                            !valid && error.to_string().contains(path),
+                            "{query}: {error}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn csv_decimal_fast_path_matches_an_exact_oracle() {
     use std::fmt::Write;
 

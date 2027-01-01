@@ -375,6 +375,14 @@ impl Translator<'_> {
                                 &format!("{}: {}", source.path.display(), field.name),
                                 IntegerInput::Declared,
                             )
+                        } else if matches!(source.reader, Reader::Csv { .. })
+                            && matches!(field.ty.kind, Kind::Timestamp(_))
+                        {
+                            checked_timestamp(
+                                &value,
+                                &field.ty,
+                                &format!("{}: {}", source.path.display(), field.name),
+                            )
                         } else if inline {
                             cast(&value, &field.ty)
                         } else {
@@ -796,6 +804,16 @@ impl Translator<'_> {
                     .join(", ");
                 ("OBJECT", format!("struct_pack({fields})"))
             }
+            Kind::Timestamp(_) => {
+                let text = format!("json_extract_string({raw}, '$')");
+                let converted = checked_timestamp(&text, ty, path);
+                let message = string(&format!("{path}: expected a JSON string for Timestamp"));
+                return format!(
+                    "CASE WHEN {raw} IS NULL OR json_type({raw}) = 'NULL' THEN NULL
+                          WHEN json_type({raw}) = 'VARCHAR' THEN {converted}
+                          ELSE error({message}) END"
+                );
+            }
             _ => {
                 let structure = string(&serde_json::Value::String(data_type(ty)).to_string());
                 return format!("json_transform_strict({raw}, {structure})");
@@ -1121,6 +1139,9 @@ impl Translator<'_> {
                     }
                     (Kind::Decimal, Kind::String) => {
                         checked_decimal(&value, DecimalInput::Text, "decimal()")
+                    }
+                    (Kind::Timestamp(_), Kind::String) => {
+                        checked_timestamp(&value, &expr.ty, "timestamp()")
                     }
                     _ => cast(&value, &expr.ty),
                 }
@@ -1524,6 +1545,20 @@ fn total_condition(expr: &Expr, operand: &dyn Fn(&Expr) -> bool) -> bool {
         Expression::Unary(Unary::IsNull | Unary::IsNotNull, value) => operand(value),
         _ => expr.ty.kind == Kind::Boolean && operand(expr),
     }
+}
+
+/// DuckDB drops a UTC offset when it casts text to TIMESTAMP, but applies it for
+/// TIMESTAMP_NS. Reject offsets other than zero so neither changes the instant.
+fn checked_timestamp(value: &str, ty: &Type, path: &str) -> String {
+    let offset =
+        string(r":[0-9]{1,2}(?:\.[0-9]*)?[[:space:]]*[+-][0-9:]*[1-9][0-9:]*[[:space:]]*$");
+    let message = string(&format!(
+        "{path}: a Timestamp has no time zone, so its UTC offset would be lost; use TimestampTZ or timestamp_tz(...)"
+    ));
+    format!(
+        "CASE WHEN regexp_matches({value}, {offset}) THEN error({message}) ELSE {} END",
+        cast(value, ty)
+    )
 }
 
 fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {

@@ -159,6 +159,12 @@ fn scan(input: &str) -> Option<Vec<Token>> {
     while let Some((start, ch)) = chars.next() {
         let kind = match ch {
             ch if ch.is_whitespace() => continue,
+            '#' => {
+                while chars.next_if(|&(_, ch)| ch != '\n').is_some() {}
+                // No suggestions while the cursor is inside the comment.
+                chars.peek()?;
+                continue;
+            }
             ch @ ('\'' | '"' | '`') => {
                 let mut word = String::new();
                 loop {
@@ -640,6 +646,14 @@ mod tests {
         assert!(options("Hotel { name: 'rooms.").is_empty());
         assert!(options("Hotel { n: 1.").is_empty());
         assert_eq!(options("`Hotel archive` {"), ["name"]);
+    }
+
+    #[test]
+    fn comments_do_not_affect_suggestions() {
+        let plain = Completion::suggest("Order | fil", &catalog()).unwrap();
+        let commented = Completion::suggest("# it's { open\nOrder | fil", &catalog()).unwrap();
+        assert_eq!(plain.items, commented.items);
+        assert!(Completion::suggest("Order | # fil", &catalog()).is_none());
     }
 
     #[test]

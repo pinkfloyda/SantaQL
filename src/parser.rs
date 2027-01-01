@@ -91,6 +91,11 @@ fn lex(input: &str) -> Result<Vec<Spanned>> {
     while let Some((offset, c)) = chars.next() {
         let token = match c {
             c if c.is_whitespace() => continue,
+            // `//` is integer division and `--` is two minus signs.
+            '#' => {
+                while chars.next_if(|(_, ch)| *ch != '\n').is_some() {}
+                continue;
+            }
             c if c.is_alphabetic() || c == '_' => {
                 let mut name = String::from(c);
                 while let Some((_, next)) =

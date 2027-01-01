@@ -437,3 +437,18 @@ fn an_inner_field_can_make_an_outer_alias_reference_ambiguous() {
             .contains("ambiguous field or enclosing alias")
     );
 }
+
+#[test]
+fn hash_comments_run_to_the_end_of_the_line() {
+    let catalog = common::order_catalog();
+    let plain = santaql::compile(
+        "Order | filter id == '# 1' { id, n: 7 // 2, m: 5--1 }",
+        &catalog,
+    );
+    let commented = santaql::compile(
+        "# Orders | nothing here\r\nOrder # source\n| filter id == '# 1' # it's { unbalanced\n{ id, # key\n n: 7 // 2, m: 5--1 } # end",
+        &catalog,
+    );
+    assert_eq!(plain.unwrap().to_string(), commented.unwrap().to_string());
+    assert!(santaql::compile("# only a comment", &catalog).is_err());
+}

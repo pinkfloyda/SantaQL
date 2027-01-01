@@ -3470,6 +3470,15 @@ fn csv_infers_float_for_nan_and_strings_for_exponent_codes() {
         (["1.2E4", "1.3E4", "7.0E1"], "Decimal"),
         (["1e-3", "1e-4", "1e+5"], "Decimal"),
         (["nancy", "inf", "nan"], "String"),
+        // DuckDB reads these as 31, 5, and -31.
+        (["0x1F", "0x2A", "7"], "String"),
+        (["0b101", "1", "2"], "String"),
+        (["-0X1f", "1.5", "2"], "String"),
+        // Float cannot hold every whole number above 2^53.
+        (["9007199254740992", "nan", "1"], "Float"),
+        (["9007199254740993", "nan", "1"], "String"),
+        (["-9223372036854775808", "nan", "1"], "String"),
+        (["123456789012345678901234", "nan", "1"], "String"),
     ] {
         let body: String = (0..)
             .zip(values)

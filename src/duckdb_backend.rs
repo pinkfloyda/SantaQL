@@ -564,10 +564,10 @@ impl Database {
             .zip(&contents)
             .map(|([name, physical], content)| {
                 let kind = match physical.as_str() {
+                    // Codes such as 12E4 would otherwise load as 120000.
+                    "BIGINT" | "DOUBLE" if content.text() => Kind::String,
                     // Decimal has no NaN or infinity.
                     "BIGINT" | "DOUBLE" if content.non_finite => Kind::Float,
-                    // Codes such as 12E4 would otherwise load as 120000.
-                    "DOUBLE" if content.only_codes() => Kind::String,
                     "BOOLEAN" => Kind::Boolean,
                     "BIGINT" => Kind::Integer,
                     // Keep the raw spelling and apply SantaQL's Decimal check
@@ -588,7 +588,7 @@ impl Database {
         let codes: Vec<_> = schema
             .iter()
             .zip(&contents)
-            .filter(|(field, content)| field.ty.kind == Kind::String && content.only_codes())
+            .filter(|(field, content)| field.ty.kind == Kind::String && content.text())
             .map(|(field, _)| field.name.clone())
             .collect();
         let sidecar = path.with_extension("schema.json");

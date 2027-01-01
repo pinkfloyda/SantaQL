@@ -169,6 +169,10 @@ pub(super) struct Contents {
     pub(super) non_finite: bool,
     codes: bool,
     numbers: bool,
+    /// A spelling such as 0x1F that only DuckDB reads as a number.
+    prefixed: bool,
+    /// A whole number that Float would round.
+    rounded: bool,
 }
 
 impl Contents {
@@ -184,6 +188,19 @@ impl Contents {
                 .iter()
                 .any(|name| word.eq_ignore_ascii_case(name));
         }
+        if matches!(field, [b'0', b'x' | b'X' | b'b' | b'B', ..]) {
+            self.prefixed = true;
+        }
+        if field.len() > 15 && !self.rounded {
+            // Every whole number up to 2^53 is a distinct Float.
+            let digits = field.strip_prefix(b"-").or(field.strip_prefix(b"+"));
+            let digits = digits.unwrap_or(field);
+            self.rounded = digits.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .is_none_or(|value| value > 1 << 53);
+        }
         // One ordinary value settles the question for the whole column.
         if !self.numbers {
             let mut parts = field.split(|byte| *byte == b'E');
@@ -196,10 +213,12 @@ impl Contents {
         }
     }
 
-    /// Every present value is digits, a capital E, and digits, such as 12E4.
-    /// Lowercase exponents and those with a sign or point remain numbers.
-    pub(super) fn only_codes(&self) -> bool {
-        self.codes && !self.numbers
+    /// Whether a column that DuckDB reads as numbers holds text. That is so if
+    /// every present value is digits, a capital E, and digits, such as 12E4, if
+    /// a value is hexadecimal or binary, or if it mixes NaN with whole numbers
+    /// that Float would round. Other exponents remain numbers.
+    pub(super) fn text(&self) -> bool {
+        self.codes && !self.numbers || self.prefixed || self.non_finite && self.rounded
     }
 }
 

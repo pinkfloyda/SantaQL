@@ -177,7 +177,9 @@ DisableForwarding yes
                 assert copied_text(b"p") == second, "p should restore the cut text"
                 escape_to_normal()
                 assert copied_text(b"u") == b"alpha   beta \nnext", "u should undo the paste"
-                assert copied_text(b"\x04") == first, "Ctrl+D should close the active tab"
+                os.write(master, b"\x04")  # Ctrl+D asks once more before discarding text.
+                wait_for(b"unsaved")
+                assert copied_text(b"\x04") == first, "A second Ctrl+D should close the active tab"
                 os.write(master, b"\x0c\x1b[Z")  # Ctrl+L, then Shift+Tab to focus the cleared output.
                 wait_for(b"Output")
                 os.write(master, b"\x1b[Z")  # Shift+Tab to the command prompt.
@@ -187,7 +189,9 @@ DisableForwarding yes
                 wait_for(b" " * len(b"stale-input"))
                 os.write(master, b"catalog\r")
                 wait_for(b"Booking")  # The catalog should run without the discarded prefix.
-                os.write(master, b"\x1b[20~")  # F9 closes the remaining tab.
+                os.write(master, b"\x1b[20~")  # F9 closes the remaining tab after a second press.
+                wait_for(b"unsaved")
+                os.write(master, b"\x1b[20~")
                 wait_for(b"2 tables")
                 os.write(master, b"quit\r")
                 wait_for(b"\x1b[?1049l")

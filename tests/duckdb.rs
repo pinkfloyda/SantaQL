@@ -4474,3 +4474,33 @@ fn nanosecond_timestamps_compare_with_dates_outside_their_range() {
         assert_eq!(rows, expected, "{predicate}");
     }
 }
+
+#[test]
+fn whole_numbers_beyond_64_bits_compare_as_decimals() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("N.json"),
+        r#"[{"id":9223372036854775807},{"id":9223372036854775808},{"id":-9223372036854775809}]"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (predicate, expected) in [
+        (
+            "id == 9223372036854775808",
+            r#"[{"id":9223372036854775808.000000000}]"#,
+        ),
+        (
+            "id == -9223372036854775809",
+            r#"[{"id":-9223372036854775809.000000000}]"#,
+        ),
+        (
+            "id > 9223372036854775807",
+            r#"[{"id":9223372036854775808.000000000}]"#,
+        ),
+    ] {
+        assert_exact_rows(&db, &format!("N | filter {predicate}"), expected);
+    }
+    let long = format!("N | filter id == 1{}", "0".repeat(29));
+    let error = db.run(&long).unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
+}

@@ -639,10 +639,9 @@ impl Parser<'_> {
                 let literal = if decimal {
                     Literal::Decimal(raw)
                 } else {
-                    Literal::Integer(
-                        raw.parse()
-                            .map_err(|_| Error("Integer literal is out of range".into()))?,
-                    )
+                    // A whole number beyond 64 bits is a Decimal, as in input files.
+                    raw.parse()
+                        .map_or_else(|_| Literal::Decimal(format!("{raw}.0")), Literal::Integer)
                 };
                 self.position += 1;
                 Ok(Value::Literal(literal))

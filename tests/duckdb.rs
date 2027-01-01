@@ -3286,6 +3286,68 @@ fn csv_validation_preserves_quoted_records_alternate_delimiters_and_single_field
 }
 
 #[test]
+fn csv_rejects_title_lines_above_a_delimited_header() {
+    let temp = TempDir::new();
+    let path = temp.0.join("T.csv");
+    let sidecar = temp.0.join("T.schema.json");
+    for (titles, title_records) in [
+        ("Sales report\n", 1),
+        ("\"Sales report\"\n", 1),
+        ("Sales report\n\n", 1),
+        ("Sales report\nQ4\n", 2),
+        ("\u{feff}Sales report\r\n", 1),
+    ] {
+        for delimiter in [",", ";", "\t", "|"] {
+            // A ragged or total row must not hide the table either.
+            for tail in ["", "3,c\n", "Total\n"] {
+                let table = format!("id,name,qty\n{}{tail}", "1,a,2\n".repeat(199));
+                fs::write(&path, format!("{titles}{}", table.replace(',', delimiter))).unwrap();
+                for declared in [false, true] {
+                    if declared {
+                        fs::write(&sidecar, r#"{"id":"Integer"}"#).unwrap();
+                    }
+                    for sample in [None, Some(1), Some(2048)] {
+                        let error = Database::open_folder_with_sample(&temp.0, sample)
+                            .err()
+                            .unwrap_or_else(|| panic!("loaded {titles:?} {delimiter:?} {tail:?}"))
+                            .to_string();
+                        assert!(
+                            error.contains("T.csv")
+                                && error.contains(&format!("record {}", title_records + 1))
+                                && error.contains("3 fields"),
+                            "{error}"
+                        );
+                    }
+                }
+                fs::remove_file(&sidecar).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn csv_title_check_keeps_single_column_files() {
+    let temp = TempDir::new();
+    for (contents, values) in [
+        ("note\n\"a, b\"\n\"c, d\"\n", vec!["a, b", "c, d"]),
+        ("note\n\"1,234\"\n\"5,678\"\n", vec!["1,234", "5,678"]),
+        // Uneven unquoted punctuation does not look like a table.
+        (
+            "note\nhello, world\nplain\na, b, c\n",
+            vec!["a, b, c", "hello, world", "plain"],
+        ),
+        ("note\nx\ny\n", vec!["x", "y"]),
+    ] {
+        fs::write(temp.0.join("T.csv"), contents).unwrap();
+        for sample in [None, Some(1)] {
+            let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+            let expected: Vec<_> = values.iter().map(|value| json!({"note": value})).collect();
+            assert_eq!(db.run("T | order by note").unwrap(), expected, "{contents}");
+        }
+    }
+}
+
+#[test]
 fn bad_csv_registration_keeps_siblings_queryable_and_retains_the_failure() {
     use std::process::Command;
     let temp = TempDir::new();

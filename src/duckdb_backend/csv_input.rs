@@ -8,6 +8,9 @@ use csv::{ReaderBuilder, StringRecord};
 
 use crate::{Error, Result, error};
 
+/// How many leading records to search for a table below title lines.
+const TITLE_SEARCH_RECORDS: usize = 10;
+
 #[derive(Clone, Copy)]
 pub(super) struct Dialect {
     delimiter: u8,
@@ -96,6 +99,9 @@ impl Dialect {
             return error(format!("{}: CSV has no header record", path.display()));
         }
         let expected = row.len();
+        if expected == 1 {
+            self.reject_title_lines(path)?;
+        }
         let mut number = 1;
         while reader
             .read_record(&mut row)
@@ -117,6 +123,46 @@ impl Dialect {
                 "{}: CSV header record 1: expected {expected} fields, found {inferred} after dialect inference",
                 path.display()
             ));
+        }
+        Ok(())
+    }
+
+    /// Title lines above a header can make the whole file sniff as one column.
+    /// Treat the first split record as a header when the next record has the
+    /// same width. Uneven punctuation in one-column text does not match.
+    fn reject_title_lines(self, path: &Path) -> Result<()> {
+        for delimiter in *b",;\t|" {
+            let option = Self {
+                delimiter,
+                quote: self.quote.or(Some(b'"')),
+                ..self
+            };
+            let mut reader = option.reader(path)?;
+            let mut row = StringRecord::new();
+            let mut header = None;
+            for number in 1..=TITLE_SEARCH_RECORDS + 1 {
+                if !reader
+                    .read_record(&mut row)
+                    .map_err(|error| csv_error(path, error))?
+                {
+                    break;
+                }
+                match header {
+                    Some((record, width)) => {
+                        if row.len() == width {
+                            return error(format!(
+                                "{}: CSV record 1 has one field, but record {record} starts a table of {width} fields separated by {:?}; \
+                                 remove the lines above the header, or quote the values if this is a one-column file",
+                                path.display(),
+                                char::from(delimiter)
+                            ));
+                        }
+                        break;
+                    }
+                    None if row.len() > 1 => header = Some((number, row.len())),
+                    None => {}
+                }
+            }
         }
         Ok(())
     }

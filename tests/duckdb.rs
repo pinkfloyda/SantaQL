@@ -4641,3 +4641,65 @@ fn nested_conditions_do_not_run_skipped_branches() {
         assert_exact_rows(&db, &query, r#"[{"n":1}]"#);
     }
 }
+
+#[test]
+fn csv_comment_characters_below_the_header_are_data() {
+    let temp = TempDir::new();
+    let path = temp.0.join("T.csv");
+    for (contents, expected) in [
+        (
+            "id,amount\n101,5\n#102,7\n103,9\n",
+            r##"[{"id":"101","amount":5},{"id":"#102","amount":7},{"id":"103","amount":9}]"##,
+        ),
+        // Comment lines above the header are skipped, and nothing else is.
+        (
+            "# made by x\n\n# again\n\nid,lang\n1,C#\n2,F\n",
+            r##"[{"id":1,"lang":"C#"},{"id":2,"lang":"F"}]"##,
+        ),
+        (
+            "# made by x\r\nid,amount\r\n1,5\r\n#2,6\r\n",
+            r##"[{"id":"#2","amount":6},{"id":"1","amount":5}]"##,
+        ),
+        // A name can start with the character.
+        (
+            "#id,amount\n1,5\n#2,6\n3,1\n",
+            r##"[{"#id":"#2","amount":6},{"#id":"1","amount":5},{"#id":"3","amount":1}]"##,
+        ),
+    ] {
+        fs::write(&path, contents).unwrap();
+        for sample in [None, Some(1), Some(2)] {
+            let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+            let key = &db.catalog()["T"][0].name;
+            let rows = db.run(&format!("T | order by `{key}`")).unwrap();
+            let text = |value: &Value| value.to_string().replace('"', "");
+            let expected: Vec<Value> = serde_json::from_str(expected).unwrap();
+            assert_eq!(rows.len(), expected.len(), "{contents:?}");
+            for row in &expected {
+                assert!(
+                    rows.iter().any(|found| row
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .all(|(name, value)| text(&found[name]) == text(value))),
+                    "{contents:?}: {rows:?}"
+                );
+            }
+        }
+    }
+    // A note below the data is an error rather than a lost line.
+    fs::write(&path, "id,amount\n1,5\n2,6\n# total 11\n").unwrap();
+    let error = match Database::open_folder(&temp.0) {
+        Ok(db) => db.run("T").unwrap_err(),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("expected 2 fields"), "{error}");
+
+    // A replaced file must still start with the comment lines being skipped.
+    fs::write(&path, "# made by x\nid,amount\n1,5\n2,6\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    fs::write(&path, "# made by x\nid,amount\n1,5\n2,6\n3,7\n").unwrap();
+    assert_eq!(db.run("T").unwrap().len(), 3);
+    fs::write(&path, "id,amount\n1,5\n2,6\n3,7\n").unwrap();
+    let error = db.run("T").unwrap_err().to_string();
+    assert!(error.contains("comment lines"), "{error}");
+}

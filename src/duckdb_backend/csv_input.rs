@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -16,9 +16,151 @@ pub(super) struct Dialect {
     delimiter: u8,
     quote: Option<u8>,
     escape: Option<u8>,
-    comment: Option<u8>,
+    preamble: Preamble,
     /// The file type names the delimiter, so do not look for another one.
     fixed: bool,
+}
+
+/// Lines that start with `#` above the header. Only these are skipped: a later
+/// line or value that holds the character is data.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Preamble {
+    /// The delimiter DuckDB chose when it also found comments.
+    delimiter: Option<u8>,
+    /// Physical lines through the last comment, including blank ones.
+    pub(super) lines: usize,
+    offset: u64,
+}
+
+impl Preamble {
+    /// The table starts at the first two neighboring lines with the same number
+    /// of fields, so a header such as #id,amount is never taken for a comment.
+    pub(super) fn find(path: &Path, tabs: bool, delimiter: Option<u8>) -> Result<Self> {
+        Self::search(path, tabs, delimiter).map_err(super::io_error(path))
+    }
+
+    fn search(path: &Path, tabs: bool, detected: Option<u8>) -> std::io::Result<Self> {
+        let none = Self {
+            delimiter: detected,
+            ..Self::default()
+        };
+        let mut reader = BufReader::new(File::open(path)?);
+        let mut offset = 0;
+        if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
+            offset = 3;
+        }
+        // The line before this one and the position before it.
+        let mut previous: Option<(Vec<u8>, Self)> = None;
+        // Comments can share their punctuation. Two of them start the table
+        // only if the first line after the comments has the same width.
+        let mut comments: Option<(u8, usize, Self)> = None;
+        let mut position = none;
+        for lines in 1.. {
+            let (line, length) = read_line(&mut reader)?;
+            offset += length;
+            if line.is_empty() && length > 0 {
+                continue;
+            }
+            let comment = line.starts_with(b"#");
+            comments = comments.filter(|(delimiter, width, _)| {
+                length == 0 || fields(&line, *delimiter).0.len() == *width
+            });
+            if let Some((_, _, start)) = comments
+                && !comment
+            {
+                return Ok(start);
+            }
+            if let Some((names, start)) = &previous {
+                let table = Dialect::candidates(tabs).iter().find(|&&delimiter| {
+                    let (names, _) = fields(names, delimiter);
+                    let (values, open) = fields(&line, delimiter);
+                    // A quoted value can continue on the next line.
+                    let same = names.len() == values.len()
+                        || open && names.len() > values.len()
+                        || length == 0;
+                    names.len() > 1
+                        && same
+                        && (!splits_text(delimiter)
+                            || detected == Some(delimiter)
+                            || numbers_below_names(names.into_iter().zip(values)))
+                });
+                match table {
+                    Some(&delimiter) if comment => {
+                        let width = fields(&line, delimiter).0.len();
+                        comments = comments.or(Some((delimiter, width, *start)));
+                    }
+                    Some(_) => return Ok(*start),
+                    None if !names.starts_with(b"#") => return Ok(none),
+                    None => {}
+                }
+            } else if !comment {
+                return Ok(none);
+            }
+            if length == 0 {
+                return Ok(none);
+            }
+            previous = Some((line, position));
+            position = Self {
+                delimiter: detected,
+                lines,
+                offset,
+            };
+        }
+        Ok(none)
+    }
+}
+
+/// The fields of one line, and whether a quote stays open at its end.
+fn fields(line: &[u8], delimiter: u8) -> (Vec<&[u8]>, bool) {
+    let mut open = false;
+    let fields = line
+        .split(|byte| {
+            open ^= *byte == b'"';
+            *byte == delimiter && !open
+        })
+        .collect();
+    (fields, open)
+}
+
+/// Semicolons and bars are common inside text.
+fn splits_text(delimiter: u8) -> bool {
+    matches!(delimiter, b';' | b'|')
+}
+
+fn numbers_below_names<'a>(mut pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> bool {
+    let number = |text: &[u8]| {
+        std::str::from_utf8(text).is_ok_and(|text| text.trim().parse::<f64>().is_ok())
+    };
+    pairs.any(|(name, value)| !number(name) && number(value))
+}
+
+/// A line without its ending, and the bytes read including the ending.
+fn read_line(reader: &mut impl BufRead) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut line = Vec::new();
+    let mut length = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((line, length));
+        }
+        let end = buffer.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        let text = end.unwrap_or(buffer.len());
+        line.extend_from_slice(&buffer[..text]);
+        let Some(end) = end else {
+            length += text as u64;
+            reader.consume(text);
+            continue;
+        };
+        let carriage = buffer[end] == b'\r';
+        length += end as u64 + 1;
+        reader.consume(end + 1);
+        if carriage && reader.fill_buf()?.first() == Some(&b'\n') {
+            length += 1;
+            reader.consume(1);
+        }
+        return Ok((line, length));
+    }
 }
 
 /// What a column's text says beyond the type DuckDB infers from it.
@@ -66,7 +208,7 @@ impl Dialect {
         delimiter: &str,
         quote: &str,
         escape: &str,
-        comment: &str,
+        preamble: Preamble,
         fixed: bool,
     ) -> Result<Self> {
         let byte = |value: &str| match value.as_bytes() {
@@ -78,17 +220,24 @@ impl Dialect {
             delimiter: byte(delimiter)?.ok_or_else(|| Error("missing CSV delimiter".into()))?,
             quote: byte(quote)?,
             escape: byte(escape)?,
-            comment: byte(comment)?,
+            preamble,
             fixed,
         })
     }
 
-    fn delimiters(&self) -> &'static [u8] {
-        if self.fixed { b"\t" } else { b",;\t|" }
+    fn candidates(tabs: bool) -> &'static [u8] {
+        if tabs { b"\t" } else { b",;\t|" }
     }
 
-    fn reader(self, path: &Path) -> Result<csv::Reader<std::fs::File>> {
-        ReaderBuilder::new()
+    fn delimiters(&self) -> &'static [u8] {
+        Self::candidates(self.fixed)
+    }
+
+    fn reader(self, path: &Path) -> Result<csv::Reader<File>> {
+        let mut file = File::open(path).map_err(super::io_error(path))?;
+        file.seek(SeekFrom::Start(self.preamble.offset))
+            .map_err(super::io_error(path))?;
+        Ok(ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
             .delimiter(self.delimiter)
@@ -96,9 +245,7 @@ impl Dialect {
             .quote(self.quote.unwrap_or(b'"'))
             .double_quote(self.escape.is_none() || self.escape == self.quote)
             .escape(self.escape.filter(|escape| Some(*escape) != self.quote))
-            .comment(self.comment)
-            .from_path(path)
-            .map_err(|error| csv_error(path, error))
+            .from_reader(file))
     }
 
     pub(super) fn validate(
@@ -138,6 +285,13 @@ impl Dialect {
     }
 
     pub(super) fn validate_replacement(self, path: &Path) -> Result<()> {
+        let preamble = self.preamble;
+        if preamble.lines > 0 && Preamble::find(path, self.fixed, preamble.delimiter)? != preamble {
+            return error(format!(
+                "{}: the comment lines above the CSV header changed; load the file again",
+                path.display()
+            ));
+        }
         self.validate_records(path, None).map(|_| ())
     }
 
@@ -208,12 +362,8 @@ impl Dialect {
                 match &header {
                     Some((record, names)) => {
                         let width = names.len();
-                        let number = |text: &str| text.trim().parse::<f64>().is_ok();
-                        let certain = matches!(delimiter, b',' | b'\t')
-                            || names
-                                .iter()
-                                .zip(&row)
-                                .any(|(name, value)| !number(name) && number(value));
+                        let pairs = names.as_byte_record().iter().zip(row.as_byte_record());
+                        let certain = !splits_text(delimiter) || numbers_below_names(pairs);
                         if row.len() == width && certain {
                             return error(format!(
                                 "{}: CSV record 1 has one field, but record {record} starts a table of {width} fields separated by {:?}; \
@@ -233,30 +383,24 @@ impl Dialect {
     }
 }
 
-pub(super) fn leading_blank_lines(path: &Path) -> Result<usize> {
-    let mut reader = BufReader::new(File::open(path).map_err(super::io_error(path))?);
-    if reader
-        .fill_buf()
-        .map_err(super::io_error(path))?
-        .starts_with(b"\xef\xbb\xbf")
-    {
-        reader.consume(3);
-    }
-    let mut bytes = reader.bytes().peekable();
-    let mut count = 0;
-    while let Some(byte) = bytes.next().transpose().map_err(super::io_error(path))? {
-        match byte {
-            b'\n' => count += 1,
-            b'\r' => {
-                count += 1;
-                if matches!(bytes.peek(), Some(Ok(b'\n'))) {
-                    bytes.next();
-                }
-            }
-            _ => break,
+/// Blank lines between the preamble, if any, and the header.
+pub(super) fn leading_blank_lines(path: &Path, preamble: Preamble) -> Result<usize> {
+    let count = || {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(preamble.offset))?;
+        let mut reader = BufReader::new(file);
+        if reader.fill_buf()?.starts_with(b"\xef\xbb\xbf") {
+            reader.consume(3);
         }
-    }
-    Ok(count)
+        let mut count = 0;
+        while let (line, 1..) = read_line(&mut reader.by_ref().take(3))?
+            && line.is_empty()
+        {
+            count += 1;
+        }
+        Ok(count)
+    };
+    count().map_err(super::io_error(path))
 }
 
 fn csv_error(path: &Path, error: csv::Error) -> Error {

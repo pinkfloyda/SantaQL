@@ -491,34 +491,55 @@ impl Database {
         let sample_size = sample.map_or(-1, |rows| rows as i64);
         // DuckDB's Integer and Double inference treats zero-padded values as
         // identifiers, while its Decimal candidate accepts them as numbers.
-        let options = format!(
-            "{filename}, header = true, skip = 0, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
-        );
-        let sniff = format!(
-            "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
+        let options = |skip: usize| {
+            format!(
+                "{filename}, header = true, skip = {skip}, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
+            )
+        };
+        let sniff = |skip: usize, more: &str| {
+            format!(
+                "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
              to_json(list_transform(Columns, lambda col: [col.name, col.type]))::VARCHAR \
-             FROM sniff_csv({options}{})",
-            if tabs { ", delim = '\t'" } else { "" }
-        );
-        let detected = self
-            .connection
-            .query_row(&sniff, [], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, u32>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(duckdb_error);
-        let (delimiter, quote, escape, newline, comment, skip, columns) = match detected {
+             FROM sniff_csv({}{}{more})",
+                options(skip),
+                if tabs { ", delim = '\t'" } else { "" }
+            )
+        };
+        let detect = |sniff: String| {
+            self.connection
+                .query_row(&sniff, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, u32>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(duckdb_error)
+        };
+        // DuckDB would drop every line that starts with a comment character and
+        // cut values that contain it. Skip only the lines above the header.
+        let plain = ", comment = ''";
+        let mut preamble = csv_input::Preamble::find(path, tabs, None)?;
+        let mut detected = detect(sniff(
+            preamble.lines,
+            if preamble.lines > 0 { plain } else { "" },
+        ));
+        if let Ok((delimiter, _, _, _, comment, ..)) = &detected
+            && !matches!(comment.as_str(), "" | "(empty)")
+        {
+            let delimiter = delimiter.bytes().next();
+            preamble = csv_input::Preamble::find(path, tabs, delimiter)?;
+            detected = detect(sniff(preamble.lines, plain));
+        }
+        let (delimiter, quote, escape, newline, _, skip, columns) = match detected {
             Ok(detected) => detected,
             Err(error) => {
                 let delimiter = if tabs { "\t" } else { "," };
-                csv_input::Dialect::detected(delimiter, "\"", "", "", tabs)?
+                csv_input::Dialect::detected(delimiter, "\"", "", preamble, tabs)?
                     .validate(path, None)?;
                 return Err(Error(format!("{}: {error}", path.display())));
             }
@@ -529,10 +550,10 @@ impl Database {
                 path.display()
             ))
         })?;
-        let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, &comment, tabs)
+        let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, preamble, tabs)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?;
         let contents = dialect.validate(path, Some(detected.len()))?;
-        if skip != 0 {
+        if skip as usize != preamble.lines {
             return error(format!(
                 "{}: CSV dialect inference would skip {skip} records before the header",
                 path.display()
@@ -643,11 +664,11 @@ impl Database {
             .join(", ");
         let option = |value: &str| sql::string(if value == "(empty)" { "" } else { value });
         let options = format!(
-            "{options}, delim = {}, quote = {}, escape = {}, comment = {}",
+            "{}, delim = {}, quote = {}, escape = {}, comment = ''",
+            options(preamble.lines),
             option(&delimiter),
             option(&quote),
-            option(&escape),
-            option(&comment)
+            option(&escape)
         );
         let fallback = if overrides.is_empty() {
             format!("read_csv_auto({options})")
@@ -656,15 +677,14 @@ impl Database {
         };
         // With auto-detect disabled DuckDB consumes the first physical line
         // as the header. Skip only leading blank lines confirmed from input.
-        let leading_blank_lines = csv_input::leading_blank_lines(path)?;
+        let header_line = preamble.lines + csv_input::leading_blank_lines(path, preamble)?;
         let fixed = format!(
             "read_csv({filename}, auto_detect = false, header = true, delim = {}, quote = {}, \
-             escape = {}, new_line = {}, comment = {}, skip = {leading_blank_lines}, columns = {{{types}}})",
+             escape = {}, new_line = {}, comment = '', skip = {header_line}, columns = {{{types}}})",
             option(&delimiter),
             option(&quote),
             option(&escape),
             option(&newline),
-            option(&comment),
         );
         Ok((
             Reader::Csv {

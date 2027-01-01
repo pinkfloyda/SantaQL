@@ -195,7 +195,7 @@ impl Database {
     /// Infer CSV and JSON schemas from a sample when a row count is supplied.
     /// Queries still read the full source, and Parquet always uses metadata.
     pub fn open_folder_with_sample(path: impl AsRef<Path>, sample: Option<usize>) -> Result<Self> {
-        Self::load_folder(path.as_ref(), sample, false).map(|(database, _)| database)
+        Self::load_folder(path.as_ref(), sample, false, None).map(|(database, _)| database)
     }
 
     /// Load usable sources and report incompatible JSON, Parquet, or CSV files.
@@ -204,13 +204,25 @@ impl Database {
         path: impl AsRef<Path>,
         sample: Option<usize>,
     ) -> Result<(Self, Vec<Error>)> {
-        Self::load_folder(path.as_ref(), sample, true)
+        Self::load_folder(path.as_ref(), sample, true, None)
+    }
+
+    /// Load only the sources that a query can refer to. File names are still
+    /// checked for duplicates, but other files are not opened.
+    pub fn open_folder_for_query(
+        path: impl AsRef<Path>,
+        sample: Option<usize>,
+        query: &str,
+    ) -> Result<(Self, Vec<Error>)> {
+        let names = crate::parser::identifiers(query)?;
+        Self::load_folder(path.as_ref(), sample, true, Some(&names))
     }
 
     fn load_folder(
         path: &Path,
         sample: Option<usize>,
         skip_unsupported: bool,
+        only: Option<&BTreeSet<String>>,
     ) -> Result<(Self, Vec<Error>)> {
         if sample.is_some_and(|rows| rows == 0 || i64::try_from(rows).is_err()) {
             return error("schema sample size must be a positive signed 64-bit row count");
@@ -247,6 +259,9 @@ impl Database {
                     "duplicate source name {name:?} while registering {}",
                     path.display()
                 ));
+            }
+            if only.is_some_and(|only| !only.contains(name)) {
+                continue;
             }
             match database.register(name, &path, format, sample) {
                 Ok(()) => {}

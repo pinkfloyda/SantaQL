@@ -165,6 +165,18 @@ fn lex(input: &str) -> Result<Vec<Spanned>> {
     Ok(tokens)
 }
 
+/// Every identifier in the text, which includes each relation it can name.
+#[cfg(feature = "duckdb-backend")]
+pub(crate) fn identifiers(input: &str) -> Result<std::collections::BTreeSet<String>> {
+    Ok(lex(input)?
+        .into_iter()
+        .filter_map(|token| match token.token {
+            Token::Name(name, _) => Some(name),
+            _ => None,
+        })
+        .collect())
+}
+
 pub(crate) fn parse(input: &str) -> Result<Document> {
     Parser {
         tokens: lex(input)?,

@@ -2416,7 +2416,10 @@ fn batch_cli_warns_and_skips_unsupported_parquet_schemas() {
         serde_json::from_slice::<Value>(&result.stdout).unwrap(),
         json!([{"id":42}])
     );
-    let warnings = String::from_utf8_lossy(&result.stderr);
+    // A query opens only the files it names, and a scan opens all of them.
+    assert!(result.stderr.is_empty());
+    let catalog = run(&["--scan"]);
+    let warnings = String::from_utf8_lossy(&catalog.stderr);
     for name in ["MapData.parquet", "ClockData.parquet", "BytesData.parquet"] {
         assert!(
             warnings
@@ -2427,7 +2430,6 @@ fn batch_cli_warns_and_skips_unsupported_parquet_schemas() {
             "{warnings}"
         );
     }
-    let catalog = run(&["--scan"]);
     assert!(catalog.status.success());
     let schema = String::from_utf8_lossy(&catalog.stdout);
     assert!(schema.contains("Good: Bag"));
@@ -2751,7 +2753,7 @@ fn batch_keeps_incompatible_json_diagnostics_without_breaking_other_sources() {
     assert!(query.status.success());
     let rows: Value = serde_json::from_slice(&query.stdout).unwrap();
     assert_eq!(rows, json!([{"id":"00501"}]));
-    check_error(&query.stderr);
+    assert!(query.stderr.is_empty());
     for statement in ["Bad", "Good | join Bad [b] on b.x == 1"] {
         let query = run(&["-q", statement]);
         assert!(!query.status.success());
@@ -3510,6 +3512,42 @@ fn csv_infers_float_for_nan_and_strings_for_exponent_codes() {
         "T | order by id { x }",
         r#"[{"x":120000.000000000},{"x":1300000.000000000}]"#,
     );
+}
+
+#[test]
+fn a_query_opens_only_the_files_it_names() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("A.csv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("B.csv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("odd name.csv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("Bad.json"), "{ not json").unwrap();
+    for (query, names) in [
+        ("A", vec!["A"]),
+        ("A | join B [b] on b.id == id", vec!["A", "B"]),
+        ("A { bs: collect(B | filter id == 1) }", vec!["A", "B"]),
+        (
+            "B | filter id == 1 as X\nX | join A [a] on a.id == id",
+            vec!["A", "B"],
+        ),
+        ("`odd name`", vec!["odd name"]),
+    ] {
+        let (db, warnings) = Database::open_folder_for_query(&temp.0, None, query).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(db.catalog().keys().collect::<Vec<_>>(), names, "{query}");
+        assert_eq!(db.run(query).unwrap().len(), 1, "{query}");
+    }
+    // A binding still cannot shadow a file that the query does not otherwise use.
+    let query = "A as B\nA";
+    let (db, _) = Database::open_folder_for_query(&temp.0, None, query).unwrap();
+    assert!(
+        db.run(query)
+            .unwrap_err()
+            .to_string()
+            .contains("already defined")
+    );
+    let (db, warnings) = Database::open_folder_for_query(&temp.0, None, "Bad").unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(db.run("Bad").unwrap_err().to_string().contains("Bad.json"));
 }
 
 #[test]

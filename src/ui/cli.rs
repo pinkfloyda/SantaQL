@@ -146,7 +146,7 @@ pub(super) fn run() -> Result<()> {
             .map_err(|error| Error(format!("{}: {error}", path.display())))?,
     };
     let folder = data.unwrap_or_else(|| PathBuf::from("."));
-    let (database, warnings) = Database::open_folder_skipping_unsupported(folder, sample)?;
+    let (database, warnings) = Database::open_folder_for_query(folder, sample, &query)?;
     let plan = database.plan(&query);
     write_warnings(&warnings, plan.as_ref().err());
     let plan = plan?;

@@ -42,6 +42,7 @@ pub struct Database {
 
 struct Source {
     path: PathBuf,
+    loaded: LoadStamp,
     reader: Reader,
     decimal_input: DecimalInput,
 }
@@ -93,6 +94,10 @@ impl Source {
         })
     }
 
+    fn changed(&self) -> bool {
+        load_stamp(&self.path) != self.loaded
+    }
+
     fn parquet_fields(&self) -> Option<&Fields> {
         // If a registered file was replaced, lower the query with guarded
         // casts until the source is registered again.
@@ -105,6 +110,16 @@ impl Source {
             _ => None,
         }
     }
+}
+
+/// The data file and its schema sidecar as they were when loading began.
+type LoadStamp = (Option<FileStamp>, Option<FileStamp>);
+
+fn load_stamp(path: &Path) -> LoadStamp {
+    (
+        file_stamp(path),
+        file_stamp(&path.with_extension("schema.json")),
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -317,6 +332,37 @@ impl Database {
         self.register_file_with_sample(name, path.as_ref(), None)
     }
 
+    /// Load a source again if its file or schema sidecar changed. The earlier
+    /// version stays available when the new one cannot be loaded.
+    pub fn reload_sampled_file(&mut self, name: &str) -> Result<bool> {
+        let Some(source) = self.sources.get(name) else {
+            return error(format!("unknown relation {name:?}"));
+        };
+        if !source.changed() {
+            return Ok(false);
+        }
+        let path = source.path.clone();
+        let source = self.sources.remove(name);
+        let schema = self.catalog.remove(name);
+        let result = self.register_sampled_file(name, &path);
+        if result.is_err() {
+            self.unavailable.remove(name);
+            self.sources
+                .extend(source.map(|source| (name.into(), source)));
+            self.catalog
+                .extend(schema.map(|schema| (name.into(), schema)));
+        }
+        result.map(|()| true)
+    }
+
+    /// Loaded sources that a query names and whose files changed since loading.
+    pub fn changed_sources(&self, query: &str) -> Result<Vec<String>> {
+        Ok(crate::parser::identifiers(query)?
+            .into_iter()
+            .filter(|name| self.sources.get(name).is_some_and(Source::changed))
+            .collect())
+    }
+
     /// Infer an interactive source from at most a sample of its rows.
     pub fn register_sampled_file(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
         self.register_file_with_sample(name, path.as_ref(), Some(2048))
@@ -362,6 +408,7 @@ impl Database {
             .to_str()
             .ok_or_else(|| Error(format!("path must be valid UTF-8: {}", path.display())))?;
         let filename = sql::string(&literal_glob(path_text));
+        let loaded = load_stamp(&path);
         let (reader, schema, decimal_input) = match format {
             Format::Csv | Format::Tsv => {
                 let tabs = matches!(format, Format::Tsv);
@@ -425,6 +472,7 @@ impl Database {
             name.into(),
             Source {
                 path,
+                loaded,
                 reader,
                 decimal_input,
             },

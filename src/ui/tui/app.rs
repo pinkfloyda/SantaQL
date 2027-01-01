@@ -103,13 +103,22 @@ impl Panel {
     fn results(&mut self, result: Result<QueryResults>) {
         match result {
             Ok(QueryResults {
+                changed,
                 json,
                 rows,
                 elapsed,
             }) => {
                 let noun = if rows == 1 { "row" } else { "rows" };
                 self.last_run = format!("{rows} {noun} · {:.2}s", elapsed.as_secs_f64());
-                self.status = format!("{} · Shift+Tab to view", self.last_run);
+                self.status = if changed.is_empty() {
+                    format!("{} · Shift+Tab to view", self.last_run)
+                } else {
+                    format!(
+                        "{} · {} changed on disk. Load again to refresh columns",
+                        self.last_run,
+                        changed.join(", ")
+                    )
+                };
                 self.last_results = Some(json);
                 self.show(Output::Results);
             }
@@ -1059,6 +1068,7 @@ mod tests {
         app.busy = Some(running(1));
         app.tab_action(TabAction::New);
         app.update(Update::Results(Ok(QueryResults {
+            changed: Vec::new(),
             json: "[42]".into(),
             rows: 1,
             elapsed: Default::default(),
@@ -1090,6 +1100,7 @@ mod tests {
         );
         assert!(app.active());
         app.update(Update::Results(Ok(QueryResults {
+            changed: Vec::new(),
             json: "[42]".into(),
             rows: 1,
             elapsed: Default::default(),

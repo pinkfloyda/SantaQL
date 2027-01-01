@@ -31,6 +31,8 @@ pub(super) enum Update {
 }
 
 pub(super) struct QueryResults {
+    /// Sources whose files changed after they were loaded.
+    pub changed: Vec<String>,
     pub json: String,
     pub rows: usize,
     pub elapsed: Duration,
@@ -148,7 +150,14 @@ impl Session {
             Err(error) => return format!("{}: {error}", path.display()),
         };
         if let Some((name, _)) = self.paths.iter().find(|(_, source)| **source == full_path) {
-            return format!("Already loaded {name} ({})", full_path.display());
+            let path = full_path.display();
+            return match self.database.reload_sampled_file(name) {
+                Ok(true) => format!("Reloaded {name} ({path})"),
+                Ok(false) => format!("Already loaded {name} ({path})"),
+                Err(error) => {
+                    format!("Could not reload {name}. Its earlier columns stay in use.\n{error}")
+                }
+            };
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             return format!("File name must be valid UTF-8: {}", path.display());
@@ -180,6 +189,7 @@ impl Session {
         let plan = self.database.plan(draft)?;
         let (json, rows) = self.database.execute_json_cancellable(&plan, cancelled)?;
         Ok(QueryResults {
+            changed: self.database.changed_sources(draft)?,
             json,
             rows,
             elapsed: started.elapsed(),
@@ -311,6 +321,39 @@ mod tests {
                 .starts_with("Loaded Bad")
         );
         assert_eq!(session.query("Bad").unwrap().rows, 1);
+    }
+
+    #[test]
+    fn loading_a_changed_file_again_refreshes_its_columns() {
+        let temp = TempDir::new();
+        let path = temp.0.join("A.csv");
+        fs::write(&path, "id\n1\n").unwrap();
+        let mut session = Session {
+            database: Database::new().unwrap(),
+            paths: BTreeMap::new(),
+        };
+        assert!(session.load_file(&path).starts_with("Loaded A"));
+        assert!(session.load_file(&path).starts_with("Already loaded A"));
+        assert!(session.query("A").unwrap().changed.is_empty());
+
+        fs::write(&path, "id,w\n1,5\n2,6\n").unwrap();
+        assert_eq!(session.query("A").unwrap().changed, ["A"]);
+        assert!(session.load_file(&path).starts_with("Reloaded A"));
+        assert_eq!(session.query("A | filter w == 6").unwrap().rows, 1);
+        assert!(session.query("A").unwrap().changed.is_empty());
+
+        // A broken replacement reports its error and keeps the columns.
+        fs::write(&path, "id,w\n1,5,7\n").unwrap();
+        let report = session.load_file(&path);
+        assert!(
+            report.starts_with("Could not reload A") && report.contains("found 3"),
+            "{report}"
+        );
+        assert!(session.database.catalog().contains_key("A"));
+        fs::write(&path, "id,w\n9,9\n").unwrap();
+        fs::write(temp.0.join("A.schema.json"), r#"{"w":"String"}"#).unwrap();
+        assert!(session.load_file(&path).starts_with("Reloaded A"));
+        assert_eq!(session.query("A | filter w == '9'").unwrap().rows, 1);
     }
 
     #[test]

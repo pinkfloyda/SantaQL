@@ -6,7 +6,7 @@ use santaql::plan::Catalog;
 use super::prompt_completion::{PromptCompletion, load_path};
 
 pub(super) const HELP: &str = "\
-load PATH       Load a file or directory and scan its schema
+load PATH       Load a file or directory, or refresh one that changed
 catalog         Show relation names and absolute paths
 schema [TABLE]  Show all schemas or one relation
 query           Open or focus a query draft

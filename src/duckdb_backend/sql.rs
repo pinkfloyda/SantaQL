@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use duckdb::arrow::datatypes::DataType;
 
-use crate::{Error, Result, plan::*};
+use crate::{Error, Result, error, plan::*};
 
 use super::{
     DecimalInput, IntegerInput, Reader, Source, contains_narrow_float, decimal_text_fits,
@@ -535,7 +535,14 @@ impl Translator<'_> {
                             || *kind == JoinKind::Left
                                 && keyed.splits_left_join(*left_row, *right_row)
                     });
-                if let Some(keyed) = keyed {
+                // DuckDB accepts a subquery in the condition of an inner join only.
+                let collects = *kind == JoinKind::Left && contains_collect(on);
+                if collects && !outer.refs.is_empty() {
+                    return error(
+                        "a left join inside a nested query cannot use collect in its condition",
+                    );
+                }
+                if keyed.is_some() || collects {
                     if !self.repeatable(left, outer) {
                         left_relation = self
                             .materialize(format!("SELECT * FROM {left_relation} AS source_row"));
@@ -564,12 +571,17 @@ impl Translator<'_> {
                     } else {
                         format!("{q}.*, {r}.santa_row AS {}", ident(right_name))
                     };
-                    let condition = self.keyed_match(&keyed, &scope)?;
+                    let condition = match &keyed {
+                        Some(keyed) => self.keyed_match(keyed, &scope)?,
+                        None => self.condition(on, &scope, false)?,
+                    };
                     let mut matches = vec![format!(
                         "SELECT {columns} FROM {} AS {q} JOIN {} AS {r} ON {condition}",
                         sides[0].0, sides[1].0
                     )];
-                    matches.extend(self.keyed_checks(&keyed, &sides, &columns, &scope)?);
+                    if let Some(keyed) = &keyed {
+                        matches.extend(self.keyed_checks(keyed, &sides, &columns, &scope)?);
+                    }
                     let matches = matches.join(" UNION ALL ");
                     let select = if *kind == JoinKind::Left {
                         // DuckDB compares every pair in a left join whose
@@ -1310,15 +1322,23 @@ impl Translator<'_> {
                 self.chain(*operator, &parts, scope)?
             }
             Expression::Binary(operator, left, right) => {
-                let left_sql = self.expr(left, scope)?;
-                if matches!(operator, Binary::And | Binary::Or) {
+                let logical = matches!(operator, Binary::And | Binary::Or);
+                let subquery = logical && needs_subquery(right, scope);
+                let left_sql = if subquery {
+                    // The left operand moves into the subquery as well.
+                    let mut scope = scope.clone();
+                    scope.nested = true;
+                    self.expr(left, &scope)?
+                } else {
+                    self.expr(left, scope)?
+                };
+                if logical {
                     let (skip, op) = if *operator == Binary::And {
                         ("FALSE", "AND")
                     } else {
                         ("TRUE", "OR")
                     };
                     let local = self.local();
-                    let subquery = needs_subquery(right, scope);
                     let mut inner = scope.clone();
                     let value = if subquery {
                         inner.guards.push(format!("{local}.v IS NOT {skip}"));

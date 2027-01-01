@@ -4821,3 +4821,31 @@ fn limit_returns_the_first_rows_of_a_file() {
     let error = db.run("C { id, r: 1 / v } | limit 1").unwrap_err();
     assert!(error.to_string().contains("division by zero"), "{error}");
 }
+
+#[test]
+fn collect_in_a_condition_works_in_left_joins_and_beside_or() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("U.csv"), "id,k\n1,1\n2,2\n3,\n").unwrap();
+    fs::write(temp.0.join("V.csv"), "id,k\n7,1\n8,1\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (query, expected) in [
+        (
+            "U [x] | left join V [v] on x.id == length(collect(V)) { id, v: v.id } | order by id, v",
+            r#"[{"id":1,"v":null},{"id":2,"v":7},{"id":2,"v":8},{"id":3,"v":null}]"#,
+        ),
+        (
+            "U [x] | left join V [v] on v.k == x.k and length(collect(V | filter k == x.k)) > 1
+             { id, v: v.id } | order by id, v",
+            r#"[{"id":1,"v":7},{"id":1,"v":8},{"id":2,"v":null},{"id":3,"v":null}]"#,
+        ),
+        (
+            "U [x] | filter (null or x.k is null) or length(collect(V)) != x.id { id } | order by id",
+            r#"[{"id":1},{"id":3}]"#,
+        ),
+    ] {
+        assert_exact_rows(&db, query, expected);
+    }
+    let nested = "U { z: collect(U [x] | left join V [v] on x.id == length(collect(V)) { id }) }";
+    let error = db.run(nested).unwrap_err().to_string();
+    assert!(error.contains("left join inside a nested query"), "{error}");
+}

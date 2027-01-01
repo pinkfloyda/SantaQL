@@ -153,6 +153,7 @@ enum IntegerInput {
 enum RegistrationError {
     Invalid(Error),
     UnsupportedParquetSchema(Error),
+    InvalidParquet(Error),
     InvalidJsonSchema(Error),
     InvalidCsv(Error),
 }
@@ -168,6 +169,7 @@ impl RegistrationError {
         match self {
             Self::Invalid(error)
             | Self::UnsupportedParquetSchema(error)
+            | Self::InvalidParquet(error)
             | Self::InvalidJsonSchema(error)
             | Self::InvalidCsv(error) => error,
         }
@@ -198,8 +200,8 @@ impl Database {
         Self::load_folder(path.as_ref(), sample, false, None).map(|(database, _)| database)
     }
 
-    /// Load usable sources and report incompatible JSON, Parquet, or CSV files.
-    /// Other errors, including duplicate source names, still stop the load.
+    /// Load usable sources and report the files that cannot be used: invalid or
+    /// unsupported data, compressed files, and files that share a source name.
     pub fn open_folder_skipping_unsupported(
         path: impl AsRef<Path>,
         sample: Option<usize>,
@@ -228,7 +230,8 @@ impl Database {
             return error("schema sample size must be a positive signed 64-bit row count");
         }
         let mut database = Self::new()?;
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
+        let mut compressed = Vec::new();
         let mut warnings = Vec::new();
         let mut paths = fs::read_dir(path)
             .map_err(io_error(path))?
@@ -238,6 +241,7 @@ impl Database {
         paths.sort();
         for path in paths {
             let Some(format) = Format::of(&path) else {
+                compressed.extend(compressed_source(&path));
                 continue;
             };
             if !path.is_file()
@@ -254,13 +258,31 @@ impl Database {
                 .ok_or_else(|| {
                     Error(format!("file name must be valid UTF-8: {}", path.display()))
                 })?;
-            if !names.insert(name.to_owned()) {
-                return error(format!(
-                    "duplicate source name {name:?} while registering {}",
-                    path.display()
-                ));
+            let skip = only.is_some_and(|only| !only.contains(name));
+            if let Some(first) = names.insert(name.to_owned(), path.clone()) {
+                if !skip_unsupported {
+                    return error(format!(
+                        "duplicate source name {name:?} while registering {}",
+                        path.display()
+                    ));
+                }
+                if !skip {
+                    // Neither file is a safe choice, so the name stays unusable.
+                    let message = format!(
+                        "duplicate source name {name:?}: {} and {}; rename one of them",
+                        first.display(),
+                        path.display()
+                    );
+                    database.sources.remove(name);
+                    database.catalog.remove(name);
+                    database
+                        .unavailable
+                        .insert(name.into(), Error(message.clone()));
+                    warnings.push(Error(message));
+                }
+                continue;
             }
-            if only.is_some_and(|only| !only.contains(name)) {
+            if skip {
                 continue;
             }
             match database.register(name, &path, format, sample) {
@@ -270,12 +292,22 @@ impl Database {
                 }
                 Err(
                     RegistrationError::InvalidJsonSchema(error)
-                    | RegistrationError::InvalidCsv(error),
+                    | RegistrationError::InvalidCsv(error)
+                    | RegistrationError::InvalidParquet(error),
                 ) if skip_unsupported => {
                     warnings.push(Error(error.0.clone()));
                     database.unavailable.insert(name.into(), error);
                 }
                 Err(error) => return Err(error.into_error()),
+            }
+        }
+        for (name, message) in compressed {
+            if skip_unsupported
+                && !names.contains_key(&name)
+                && only.is_none_or(|only| only.contains(&name))
+            {
+                warnings.push(Error(message.clone()));
+                database.unavailable.insert(name, Error(message));
             }
         }
         Ok((database, warnings))
@@ -300,7 +332,9 @@ impl Database {
             .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
         match self.register(name, path, format, sample) {
             Err(
-                RegistrationError::InvalidJsonSchema(error) | RegistrationError::InvalidCsv(error),
+                RegistrationError::InvalidJsonSchema(error)
+                | RegistrationError::InvalidCsv(error)
+                | RegistrationError::InvalidParquet(error),
             ) => {
                 self.unavailable.insert(name.into(), Error(error.0.clone()));
                 Err(error)
@@ -603,7 +637,13 @@ impl Database {
         source: &str,
         path: &Path,
     ) -> std::result::Result<(Schema, Fields), RegistrationError> {
-        let read_error = |error| Error(format!("{}: {}", path.display(), duckdb_error(error)));
+        let read_error = |error| {
+            RegistrationError::InvalidParquet(Error(format!(
+                "{}: {}",
+                path.display(),
+                duckdb_error(error)
+            )))
+        };
         let mut statement = self
             .connection
             .prepare(&format!("SELECT * FROM {source} LIMIT 0"))
@@ -744,6 +784,27 @@ impl Format {
             _ => None,
         }
     }
+}
+
+/// Explain why a compressed data file does not appear as a relation.
+fn compressed_source(path: &Path) -> Option<(String, String)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "gz" | "zst" | "bz2" | "xz" | "zip") {
+        return None;
+    }
+    let inner = Path::new(path.file_stem()?);
+    Format::of(inner)?;
+    let name = inner.file_stem()?.to_str()?;
+    (!name.starts_with('.')).then(|| {
+        (
+            name.to_owned(),
+            format!(
+                "{}: compressed files are not supported; decompress it to {}",
+                path.display(),
+                inner.display()
+            ),
+        )
+    })
 }
 
 fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error {

@@ -2445,7 +2445,8 @@ fn batch_cli_warns_and_skips_unsupported_parquet_schemas() {
     assert!(Database::open_folder(&temp.0).is_err());
 
     fs::write(temp.0.join("MapData.csv"), "id\n1\n").unwrap();
-    let duplicate = run(&["-q", "Good"]);
+    assert!(run(&["-q", "Good"]).status.success());
+    let duplicate = run(&["-q", "MapData"]);
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate source name"));
 }
@@ -3548,6 +3549,60 @@ fn a_query_opens_only_the_files_it_names() {
     let (db, warnings) = Database::open_folder_for_query(&temp.0, None, "Bad").unwrap();
     assert_eq!(warnings.len(), 1);
     assert!(db.run("Bad").unwrap_err().to_string().contains("Bad.json"));
+}
+
+#[test]
+fn unusable_files_leave_the_rest_of_the_folder_queryable() {
+    use std::process::Command;
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    fs::write(temp.0.join("Good.csv"), "id\n1\n").unwrap();
+    let whole = temp.0.join("Cut.parquet");
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT * FROM range(1000)) TO {} (FORMAT PARQUET)",
+            quote(&whole)
+        ))
+        .unwrap();
+    let bytes = fs::read(&whole).unwrap();
+    fs::write(&whole, &bytes[..bytes.len() / 2]).unwrap();
+    fs::write(temp.0.join("Empty.parquet"), "").unwrap();
+    fs::write(temp.0.join("Text.parquet"), "not a parquet file").unwrap();
+    fs::write(temp.0.join("Two.csv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("Two.json"), r#"[{"id":2}]"#).unwrap();
+    fs::write(temp.0.join("Three.csv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("Three.json"), "[]").unwrap();
+    fs::write(temp.0.join("Three.tsv"), "id\n1\n").unwrap();
+    fs::write(temp.0.join("Zip.csv.gz"), "").unwrap();
+    fs::write(temp.0.join("Good.csv.gz"), "").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_santaql"))
+            .arg(&temp.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), stderr)
+    };
+    assert_eq!(run(&["-q", "Good"]), (true, String::new()));
+    let (ok, warnings) = run(&["--scan"]);
+    assert!(ok, "{warnings}");
+    for (name, reason) in [
+        ("Cut", "Cut.parquet"),
+        ("Empty", "Empty.parquet"),
+        ("Text", "Text.parquet"),
+        ("Two", "duplicate source name"),
+        ("Three", "duplicate source name"),
+        ("Zip", "decompress it to Zip.csv"),
+    ] {
+        assert!(warnings.contains(reason), "{warnings}");
+        for query in [name.into(), format!("Good | join {name} [x] on x.id == id")] {
+            let (ok, error) = run(&["-q", &query]);
+            assert!(!ok && error.contains(reason), "{query}: {error}");
+        }
+    }
+    assert!(!warnings.contains("Good.csv.gz"), "{warnings}");
+    assert!(Database::open_folder(&temp.0).is_err());
 }
 
 #[test]

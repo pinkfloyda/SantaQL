@@ -3286,6 +3286,101 @@ fn csv_validation_preserves_quoted_records_alternate_delimiters_and_single_field
 }
 
 #[test]
+fn materialized_equality_joins_use_hash_joins_and_match_brute_force() {
+    use std::fmt::Write;
+
+    let temp = TempDir::new();
+    // Duplicate and missing keys on both sides, and keys without a partner.
+    let side = |step: i64, offset: i64| -> Vec<(i64, Option<i64>)> {
+        (0..300)
+            .map(|id| (id, (id % 11 != 0).then_some((id * step + offset) % 90)))
+            .collect()
+    };
+    let (left, right) = (side(7, 0), side(5, 40));
+    for (name, rows) in [("L", &left), ("R", &right)] {
+        let key = |key: &Option<i64>, none: &str| key.map_or(none.into(), |key| key.to_string());
+        let mut csv = String::from("id,k,x\n");
+        let mut json = String::new();
+        for (id, k) in rows {
+            writeln!(csv, "{id},{},{}.5", key(k, ""), id % 5).unwrap();
+            writeln!(json, r#"{{"id":{id},"o":{{"k":{}}}}}"#, key(k, "null")).unwrap();
+        }
+        fs::write(temp.0.join(format!("{name}.csv")), csv).unwrap();
+        fs::write(temp.0.join(format!("{name}j.jsonl")), json).unwrap();
+    }
+    let db = Database::open_folder(&temp.0).unwrap();
+    let pairs = |keep: &dyn Fn(i64, i64) -> bool, outer: bool| -> Vec<Value> {
+        let mut rows = Vec::new();
+        for (l, lk) in &left {
+            let mut matched = false;
+            for (r, rk) in &right {
+                if lk.is_some() && lk == rk && keep(*l, *r) {
+                    matched = true;
+                    rows.push(json!({"l": l, "r": r}));
+                }
+            }
+            if outer && !matched {
+                rows.push(json!({"l": l, "r": null}));
+            }
+        }
+        rows
+    };
+    let connection = Connection::open_in_memory().unwrap();
+    let all = |_: i64, _: i64| true;
+    let bigger = |l: i64, r: i64| l % 5 > r % 5;
+    for (query, expected) in [
+        (
+            "L | join R [r] on r.k == k { l: id, r: r.id }",
+            pairs(&all, false),
+        ),
+        (
+            "L | left join R [r] on r.k == k { l: id, r: r.id }",
+            pairs(&all, true),
+        ),
+        (
+            "L | left join R [r] on r.k == k and x > r.x { l: id, r: r.id }",
+            pairs(&bigger, true),
+        ),
+        (
+            "Lj | join Rj [r] on r.o.k == o.k { l: id, r: r.id }",
+            pairs(&all, false),
+        ),
+        (
+            "Lj | left join R [r] on o.k == r.k { l: id, r: r.id }",
+            pairs(&all, true),
+        ),
+        // The second join uses a field of the record added by the first.
+        (
+            "L | join L [m] on m.id == id | join R [r] on r.k == m.k { l: id, r: r.id }",
+            pairs(&all, false),
+        ),
+    ] {
+        let plan = db.plan(query).unwrap();
+        assert_eq!(bag(db.execute(&plan).unwrap()), bag(expected), "{query}");
+        let explain = format!("EXPLAIN {}", db.sql(&plan).unwrap());
+        let physical: String = connection
+            .query_row(&explain, [], |row| row.get(1))
+            .unwrap();
+        assert!(
+            physical.contains("HASH_JOIN") && !physical.contains("NESTED_LOOP"),
+            "{query}\n{physical}"
+        );
+    }
+    // Conditions that can fail keep left-to-right short-circuiting.
+    fs::write(temp.0.join("Z.csv"), "id,d\n1,0\n2,2\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "Z | join Z [z] on z.id == id and d != 0 and 4 // d == 2 { id }",
+        r#"[{"id":2}]"#,
+    );
+    assert!(
+        db.run("Z | join Z [z] on z.id == id and 4 // d == 2")
+            .is_err()
+    );
+}
+
+#[test]
 fn csv_decimal_fast_path_matches_an_exact_oracle() {
     use std::fmt::Write;
 

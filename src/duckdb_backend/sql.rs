@@ -467,7 +467,17 @@ impl Translator<'_> {
                 scope
                     .refs
                     .insert(*right_row, Reference::Value(format!("{r}.santa_row")));
-                let on = self.condition(on, &scope, inline)?;
+                // A plain condition lets DuckDB hash equality keys. Only the two
+                // joined rows may appear, and every operand must be total.
+                let rows = [
+                    (*left_row, left.schema.as_slice()),
+                    (*right_row, right.schema.as_slice()),
+                ];
+                let direct = inline
+                    || total_condition(on, &|value| {
+                        total_operand(value, &|path| local_path(path, &rows))
+                    });
+                let on = self.condition(on, &scope, direct)?;
                 let join = if *kind == JoinKind::Left {
                     "LEFT JOIN"
                 } else {
@@ -1459,31 +1469,55 @@ fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -
     })
 }
 
+/// Accept a field of a local row, or a field reached through its Objects.
+/// Extraction from a null Object yields null and cannot fail.
+fn local_path(value: &Expr, rows: &[(Binding, &[Field])]) -> bool {
+    if let Expression::Field(input, name) = &value.node
+        && matches!(input.node, Expression::Field(..))
+    {
+        return matches!(&input.ty.kind, Kind::Object(fields)
+            if fields.iter().any(|field| field.name == *name && field.ty.kind == value.ty.kind))
+            && local_path(input, rows);
+    }
+    direct_field(value, rows, &Scope::default())
+}
+
 fn simple_filter(expr: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -> bool {
-    let operand = |value: &Expr| {
-        if !value.ty.ordered_scalar() && value.ty.kind != Kind::Boolean {
-            return false;
+    total_condition(expr, &|value| {
+        total_operand(value, &|field| direct_field(field, rows, outer))
+    })
+}
+
+fn total_operand(value: &Expr, field: &dyn Fn(&Expr) -> bool) -> bool {
+    if !value.ty.ordered_scalar() && value.ty.kind != Kind::Boolean {
+        return false;
+    }
+    match &value.node {
+        Expression::Literal(Literal::Decimal(text)) => {
+            value.ty.kind == Kind::Decimal && !text.contains(['e', 'E']) && decimal_text_fits(text)
         }
-        match &value.node {
-            Expression::Literal(Literal::Decimal(text)) => {
-                value.ty.kind == Kind::Decimal
-                    && !text.contains(['e', 'E'])
-                    && decimal_text_fits(text)
-            }
-            Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
-            _ => direct_field(value, rows, outer),
-        }
-    };
+        Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
+        _ => field(value),
+    }
+}
+
+fn total_condition(expr: &Expr, operand: &dyn Fn(&Expr) -> bool) -> bool {
     match &expr.node {
         Expression::Binary(Binary::And | Binary::Or, left, right) => {
-            simple_filter(left, rows, outer) && simple_filter(right, rows, outer)
+            total_condition(left, operand) && total_condition(right, operand)
         }
         Expression::Binary(
             Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge,
             left,
             right,
         ) => {
+            // Widening a WideInteger to Decimal can overflow.
+            let kinds = (&left.ty.kind, &right.ty.kind);
             (left.ty.kind == right.ty.kind || left.ty.numeric() && right.ty.numeric())
+                && !matches!(
+                    kinds,
+                    (Kind::WideInteger, Kind::Decimal) | (Kind::Decimal, Kind::WideInteger)
+                )
                 && operand(left)
                 && operand(right)
         }

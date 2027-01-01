@@ -437,14 +437,22 @@ impl Translator<'_> {
                 row,
                 predicate,
             } => {
-                let relation = self.relation(input, outer)?;
+                let mut relation = self.relation(input, outer)?;
+                let correlated_key = !outer.refs.is_empty() && lone_equality(predicate, outer);
+                if !inline && correlated_key && self.inline_scan(input) {
+                    // DuckDB does not move a key that can fail below the scan's
+                    // projection, which would leave a cross product. These
+                    // casts are total, so reading the scan early adds no error.
+                    relation = self.materialize(format!("SELECT * FROM {relation} AS source_row"));
+                }
                 let (q, scope) = row_scope(outer, *row, &input.schema);
                 // Expose total correlated scan predicates to DuckDB's join
                 // optimizer. Fallible scans still have a materialized input.
                 let direct = inline
                     || (!outer.refs.is_empty()
                         && matches!(input.node, Relation::Scan(_))
-                        && simple_filter(predicate, &[(*row, &input.schema)], outer));
+                        && simple_filter(predicate, &[(*row, &input.schema)], outer))
+                    || correlated_key;
                 let condition = self.condition(predicate, &scope, direct)?;
                 let condition = match &outer.collect_filter {
                     Some((binding, constraint)) if binding == row => {
@@ -491,6 +499,7 @@ impl Translator<'_> {
                     (*right_row, right.schema.as_slice()),
                 ];
                 let direct = inline
+                    || lone_equality(on, outer)
                     || total_condition(on, &|value| {
                         total_operand(value, &|path| local_path(path, &rows))
                     });
@@ -1501,6 +1510,18 @@ fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -
             .iter()
             .any(|field| field.name == name && field.ty.kind == value.ty.kind)
     })
+}
+
+/// A single equality evaluates both operands for every pair of rows, so there is
+/// no short-circuit order to preserve. Skipped branches add guards, and then a
+/// hash join could evaluate a key for a row that the guard excludes.
+fn lone_equality(expr: &Expr, outer: &Scope<'_>) -> bool {
+    matches!(&expr.node, Expression::Binary(Binary::Eq, left, right)
+        if left.ty.kind != Kind::Null
+            && right.ty.kind != Kind::Null
+            && !contains_collect(left)
+            && !contains_collect(right))
+        && outer.guards.is_empty()
 }
 
 fn used_names(plan: &Plan) -> BTreeSet<String> {

@@ -3725,6 +3725,84 @@ fn parquet_single_precision_floats_equal_their_decimal_spelling() {
 }
 
 #[test]
+fn computed_equality_keys_keep_their_errors_and_skip_absent_pairs() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("H.csv"), "id\n0\n1\n2\n").unwrap();
+    fs::write(
+        temp.0.join("B.csv"),
+        "id,hid,z\n1,0,1\n2,1,1\n3,1,1\n4,,0\n",
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let counts = "H [h] { id, n: length(collect(B | filter hid + 0 == h.id)) } | order by id";
+    assert_exact_rows(
+        &db,
+        counts,
+        r#"[{"id":0,"n":1},{"id":1,"n":2},{"id":2,"n":0}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "H | left join B [b] on b.hid + 1 == id + 1 { id, b: b.id } | order by id, b",
+        r#"[{"id":0,"b":1},{"id":1,"b":2},{"id":1,"b":3},{"id":2,"b":null}]"#,
+    );
+    // Neither input form may leave a cross product behind.
+    let connection = Connection::open_in_memory().unwrap();
+    let parquet = TempDir::new();
+    for name in ["H", "B"] {
+        connection
+            .execute_batch(&format!(
+                "COPY (SELECT * FROM read_csv({})) TO {} (FORMAT PARQUET)",
+                quote(&temp.0.join(format!("{name}.csv"))),
+                quote(&parquet.0.join(format!("{name}.parquet")))
+            ))
+            .unwrap();
+    }
+    for folder in [&temp.0, &parquet.0] {
+        let db = Database::open_folder(folder).unwrap();
+        let plan = db.plan(counts).unwrap();
+        assert_eq!(
+            db.execute(&plan).unwrap(),
+            [
+                json!({"id":0,"n":1}),
+                json!({"id":1,"n":2}),
+                json!({"id":2,"n":0})
+            ]
+        );
+        let explain = format!("EXPLAIN {}", db.sql(&plan).unwrap());
+        let physical: String = connection
+            .query_row(&explain, [], |row| row.get(1))
+            .unwrap();
+        assert!(
+            !physical.contains("CROSS_PRODUCT") && !physical.contains("NESTED_LOOP"),
+            "{physical}"
+        );
+    }
+    // A zero divisor fails once there is a pair to compare, and not before.
+    let nested = "H [h] | filter id > LOW { n: length(collect(B | filter 1 // z == h.id)) }";
+    let joined = "H | filter id > LOW | join B [b] on 1 // b.z == id";
+    let left = "H | filter id > LOW | left join B [b] on 1 // b.z == id";
+    let reversed = "B | join B [none] on none.id == id + 100 | join H [h] on 1 // z == h.id";
+    for query in [nested, joined, left] {
+        let error = db.run(&query.replace("LOW", "0")).unwrap_err().to_string();
+        assert!(error.contains("division by zero"), "{query}: {error}");
+        assert_eq!(
+            db.run(&query.replace("LOW", "9")).unwrap().len(),
+            0,
+            "{query}"
+        );
+    }
+    assert_eq!(db.run(reversed).unwrap().len(), 0);
+    let empty_right = "B | left join H [h] on 1 // z == h.id and h.id > 9 { id }";
+    assert!(db.run(empty_right).is_err());
+    // A skipped branch never evaluates its keys.
+    assert_exact_rows(
+        &db,
+        "H [h] { ok: id < 9 or length(collect(B | filter 1 // z == h.id)) > 0 } | distinct",
+        r#"[{"ok":true}]"#,
+    );
+}
+
+#[test]
 fn csv_decimal_fast_path_matches_an_exact_oracle() {
     use std::fmt::Write;
 

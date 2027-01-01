@@ -452,3 +452,31 @@ fn hash_comments_run_to_the_end_of_the_line() {
     assert_eq!(plain.unwrap().to_string(), commented.unwrap().to_string());
     assert!(santaql::compile("# only a comment", &catalog).is_err());
 }
+
+#[test]
+fn syntax_errors_name_the_line_and_column_and_suggest_a_fix() {
+    let catalog = common::order_catalog();
+    for (query, expected) in [
+        (
+            "Order | filter id = 1",
+            "unexpected character '=' at line 1, column 19. Use == to compare",
+        ),
+        (
+            "Order\n| filter id == \"é\" & true",
+            "unexpected character '&' at line 2, column 20. Use and",
+        ),
+        ("Order | filter !true", "line 1, column 16. Use not"),
+        ("Order\n| filter id == 'a", "token at line 2, column 16"),
+        ("Order\r\n  | filtr", "at line 2, column 5"),
+        ("Order |\n", "at line 2, column 1"),
+        (
+            "Order { x: 2e-10 }",
+            "cannot have an exponent at line 1, column 12. Use float(\"2e-10\")",
+        ),
+    ] {
+        let error = santaql::compile(query, &catalog)
+            .expect_err(query)
+            .to_string();
+        assert!(error.contains(expected), "{query}: {error}");
+    }
+}

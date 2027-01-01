@@ -85,6 +85,14 @@ struct Spanned {
     offset: usize,
 }
 
+/// Lines and columns count from one, and columns count characters.
+fn location(input: &str, offset: usize) -> String {
+    let before = &input[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!("line {line}, column {column}")
+}
+
 fn lex(input: &str) -> Result<Vec<Spanned>> {
     let mut chars = input.char_indices().peekable();
     let mut tokens = Vec::new();
@@ -120,6 +128,24 @@ fn lex(input: &str) -> Result<Vec<Spanned>> {
                         number.push(next);
                     }
                 }
+                let mut exponent = chars.clone();
+                if exponent
+                    .next_if(|(_, ch)| matches!(ch, 'e' | 'E'))
+                    .is_some()
+                {
+                    let sign = exponent.next_if(|(_, ch)| matches!(ch, '+' | '-'));
+                    let mut digits = String::new();
+                    while let Some((_, next)) = exponent.next_if(|(_, ch)| ch.is_ascii_digit()) {
+                        digits.push(next);
+                    }
+                    if !digits.is_empty() {
+                        let sign = sign.map_or(String::new(), |(_, ch)| ch.to_string());
+                        return error(format!(
+                            "a number cannot have an exponent at {}. Use float(\"{number}e{sign}{digits}\")",
+                            location(input, offset)
+                        ));
+                    }
+                }
                 Token::Number(number, decimal)
             }
             '\'' | '"' | '`' => {
@@ -129,10 +155,15 @@ fn lex(input: &str) -> Result<Vec<Spanned>> {
                         Some((_, ch)) if ch == c => break,
                         Some((at, '\\')) => match chars.next() {
                             Some((_, ch)) if ch == c || ch == '\\' => value.push(ch),
-                            _ => return error(format!("invalid escape at byte {at}")),
+                            _ => {
+                                return error(format!("invalid escape at {}", location(input, at)));
+                            }
                         },
                         Some((_, '\n' | '\r' | '\0')) | None => {
-                            return error(format!("unterminated quoted token at byte {offset}"));
+                            return error(format!(
+                                "unterminated quoted token at {}",
+                                location(input, offset)
+                            ));
                         }
                         Some((_, ch)) => value.push(ch),
                     }
@@ -153,7 +184,16 @@ fn lex(input: &str) -> Result<Vec<Spanned>> {
                     .copied()
                     .find(|s| input[offset..].starts_with(s))
                 else {
-                    return error(format!("unexpected character {c:?} at byte {offset}"));
+                    let hint = match c {
+                        '=' => ". Use == to compare values, or a colon to name a field",
+                        '!' => ". Use not to negate a condition, or != to compare values",
+                        '&' => ". Use and to combine conditions",
+                        _ => "",
+                    };
+                    return error(format!(
+                        "unexpected character {c:?} at {}{hint}",
+                        location(input, offset)
+                    ));
                 };
                 for _ in 1..symbol.len() {
                     chars.next();
@@ -184,18 +224,20 @@ pub(crate) fn identifiers(input: &str) -> Result<std::collections::BTreeSet<Stri
 
 pub(crate) fn parse(input: &str) -> Result<Document> {
     Parser {
+        input,
         tokens: lex(input)?,
         position: 0,
     }
     .document()
 }
 
-struct Parser {
+struct Parser<'a> {
+    input: &'a str,
     tokens: Vec<Spanned>,
     position: usize,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn token(&self, offset: usize) -> &Token {
         self.tokens
             .get(self.position + offset)
@@ -241,8 +283,8 @@ impl Parser {
 
     fn fail<T>(&self, message: impl std::fmt::Display) -> Result<T> {
         error(format!(
-            "{message} at byte {}",
-            self.tokens[self.position].offset
+            "{message} at {}",
+            location(self.input, self.tokens[self.position].offset)
         ))
     }
 

@@ -3551,6 +3551,38 @@ fn a_query_opens_only_the_files_it_names() {
 }
 
 #[test]
+fn tsv_files_split_only_on_tabs() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("T.tsv"),
+        "id\tnote\tprice\n1\ta, b, c\t2.5\n2\td, e, f\t\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("One.tsv"),
+        "last, first\nDoe, Jane\nRoe, Rick\n",
+    )
+    .unwrap();
+    for sample in [None, Some(1)] {
+        let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+        assert_exact_rows(
+            &db,
+            "T | order by id",
+            r#"[{"id":1,"note":"a, b, c","price":2.500000000},{"id":2,"note":"d, e, f","price":null}]"#,
+        );
+        assert_eq!(db.run("One").unwrap().len(), 2);
+    }
+    for (body, expected) in [
+        ("id\tx\n1\t2\n3\n", "expected 2 fields, found 1"),
+        ("Report\nid\tx\n1\t2\n", "starts a table of 2 fields"),
+    ] {
+        fs::write(temp.0.join("T.tsv"), body).unwrap();
+        let error = Database::open_folder(&temp.0).err().unwrap().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn csv_decimal_fast_path_matches_an_exact_oracle() {
     use std::fmt::Write;
 

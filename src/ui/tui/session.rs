@@ -198,7 +198,7 @@ pub(super) fn is_data_file(path: &Path) -> bool {
         && path.extension().is_some_and(|extension| {
             matches!(
                 extension.to_string_lossy().to_ascii_lowercase().as_str(),
-                "csv" | "json" | "jsonl" | "ndjson" | "parquet" | "pq"
+                "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "parquet" | "pq"
             )
         })
 }

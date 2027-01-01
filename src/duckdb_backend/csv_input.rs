@@ -17,6 +17,8 @@ pub(super) struct Dialect {
     quote: Option<u8>,
     escape: Option<u8>,
     comment: Option<u8>,
+    /// The file type names the delimiter, so do not look for another one.
+    fixed: bool,
 }
 
 /// What a column's text says beyond the type DuckDB infers from it.
@@ -65,6 +67,7 @@ impl Dialect {
         quote: &str,
         escape: &str,
         comment: &str,
+        fixed: bool,
     ) -> Result<Self> {
         let byte = |value: &str| match value.as_bytes() {
             b"" | b"(empty)" => Ok(None),
@@ -76,7 +79,12 @@ impl Dialect {
             quote: byte(quote)?,
             escape: byte(escape)?,
             comment: byte(comment)?,
+            fixed,
         })
+    }
+
+    fn delimiters(&self) -> &'static [u8] {
+        if self.fixed { b"\t" } else { b",;\t|" }
     }
 
     fn reader(self, path: &Path) -> Result<csv::Reader<std::fs::File>> {
@@ -104,7 +112,7 @@ impl Dialect {
             // under an unrelated delimiter. Ask what the original header
             // says under the delimiters supported by automatic inference.
             let mut strongest = 0;
-            for delimiter in [self.delimiter, b',', b';', b'\t', b'|'] {
+            for &delimiter in self.delimiters() {
                 let option = Self {
                     delimiter,
                     quote: self.quote.or(Some(b'"')),
@@ -179,7 +187,7 @@ impl Dialect {
     /// Treat the first split record as a header when the next record has the
     /// same width. Uneven punctuation in one-column text does not match.
     fn reject_title_lines(self, path: &Path) -> Result<()> {
-        for delimiter in *b",;\t|" {
+        for &delimiter in self.delimiters() {
             let option = Self {
                 delimiter,
                 quote: self.quote.or(Some(b'"')),

@@ -329,9 +329,10 @@ impl Database {
             .ok_or_else(|| Error(format!("path must be valid UTF-8: {}", path.display())))?;
         let filename = sql::string(&literal_glob(path_text));
         let (reader, schema, decimal_input) = match format {
-            Format::Csv => {
+            Format::Csv | Format::Tsv => {
+                let tabs = matches!(format, Format::Tsv);
                 let (reader, schema) = self
-                    .csv_source(&path, &filename, sample)
+                    .csv_source(&path, &filename, sample, tabs)
                     .map_err(RegistrationError::InvalidCsv)?;
                 (reader, schema, DecimalInput::Csv)
             }
@@ -402,6 +403,7 @@ impl Database {
         path: &Path,
         filename: &str,
         sample: Option<usize>,
+        tabs: bool,
     ) -> Result<(Reader, Schema)> {
         let stamp = file_stamp(path);
         let sample_size = sample.map_or(-1, |rows| rows as i64);
@@ -413,7 +415,8 @@ impl Database {
         let sniff = format!(
             "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
              to_json(list_transform(Columns, lambda col: [col.name, col.type]))::VARCHAR \
-             FROM sniff_csv({options})"
+             FROM sniff_csv({options}{})",
+            if tabs { ", delim = '\t'" } else { "" }
         );
         let detected = self
             .connection
@@ -432,7 +435,9 @@ impl Database {
         let (delimiter, quote, escape, newline, comment, skip, columns) = match detected {
             Ok(detected) => detected,
             Err(error) => {
-                csv_input::Dialect::detected(",", "\"", "", "")?.validate(path, None)?;
+                let delimiter = if tabs { "\t" } else { "," };
+                csv_input::Dialect::detected(delimiter, "\"", "", "", tabs)?
+                    .validate(path, None)?;
                 return Err(Error(format!("{}: {error}", path.display())));
             }
         };
@@ -442,7 +447,7 @@ impl Database {
                 path.display()
             ))
         })?;
-        let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, &comment)
+        let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, &comment, tabs)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?;
         let contents = dialect.validate(path, Some(detected.len()))?;
         if skip != 0 {
@@ -724,6 +729,7 @@ fn parse_result_row(text: &str) -> Result<Value> {
 #[derive(Clone, Copy)]
 enum Format {
     Csv,
+    Tsv,
     Json,
     Parquet,
 }
@@ -732,6 +738,7 @@ impl Format {
     fn of(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
             "csv" => Some(Self::Csv),
+            "tsv" => Some(Self::Tsv),
             "json" | "jsonl" | "ndjson" => Some(Self::Json),
             "parquet" | "pq" => Some(Self::Parquet),
             _ => None,

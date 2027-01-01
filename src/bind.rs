@@ -393,6 +393,13 @@ impl Binder<'_> {
     }
 
     fn value(&mut self, value: Value, scope: &Scope) -> Result<Expr> {
+        let value = self.operand(value, scope)?;
+        check_literal(&value)?;
+        Ok(value)
+    }
+
+    /// Bind a value whose caller decides whether a number literal is a Float.
+    fn operand(&mut self, value: Value, scope: &Scope) -> Result<Expr> {
         match value {
             Value::Literal(value) => Ok(Expr::literal(value)),
             Value::Name(name) => scope.name(&name, false),
@@ -418,21 +425,31 @@ impl Binder<'_> {
                     Expression::Collect(Box::new(plan)),
                 ))
             }
+            Value::Unary(operator @ (Unary::Plus | Unary::Minus), value) => {
+                unary(operator, self.operand(*value, scope)?)
+            }
             Value::Unary(operator, value) => unary(operator, self.value(*value, scope)?),
-            Value::Binary(operator, left, right) => binary(
-                operator,
-                self.value(*left, scope)?,
-                self.value(*right, scope)?,
-            ),
+            Value::Binary(operator, left, right) => {
+                let mut left = self.operand(*left, scope)?;
+                let mut right = self.operand(*right, scope)?;
+                if left.ty.kind == Kind::Float {
+                    float_literal(&mut right)?;
+                } else if right.ty.kind == Kind::Float {
+                    float_literal(&mut left)?;
+                }
+                check_literal(&left)?;
+                check_literal(&right)?;
+                binary(operator, left, right)
+            }
             Value::Project(value, alias, fields) => {
                 let value = self.value(*value, scope)?;
                 self.projection(value, alias, fields, scope)
             }
             Value::Object(fields) => Ok(Expr::object(self.fields(fields, scope)?)),
             Value::List(values) => {
-                let items: Vec<_> = values
+                let mut items: Vec<_> = values
                     .into_iter()
-                    .map(|value| self.value(value, scope))
+                    .map(|value| self.operand(value, scope))
                     .collect::<Result<_>>()?;
                 let mut element: Option<Type> = None;
                 for item in &items {
@@ -440,6 +457,13 @@ impl Binder<'_> {
                         Some(existing) => common_type(&existing, &item.ty)?,
                         None => item.ty.clone(),
                     });
+                }
+                let float = element.as_ref().is_some_and(|ty| ty.kind == Kind::Float);
+                for item in &mut items {
+                    if float {
+                        float_literal(item)?;
+                    }
+                    check_literal(item)?;
                 }
                 Ok(Expr::new(
                     Type::list(
@@ -468,7 +492,11 @@ impl Binder<'_> {
         }
         let [arg] =
             <[_; 1]>::try_from(args).map_err(|_| Error(format!("{name} requires one argument")))?;
-        let arg = self.value(arg, scope)?;
+        let mut arg = self.operand(arg, scope)?;
+        if conversion == Some(Kind::Float) {
+            float_literal(&mut arg)?;
+        }
+        check_literal(&arg)?;
         if let Some(kind) = conversion {
             if !matches!(arg.ty.kind, Kind::String | Kind::Null)
                 && !(matches!(kind, Kind::Decimal | Kind::Float) && arg.ty.numeric())
@@ -583,6 +611,45 @@ impl Binder<'_> {
                 })
             })
             .collect()
+    }
+}
+
+/// Read a signed number literal as a Float, without rounding it to Decimal first.
+fn float_literal(expr: &mut Expr) -> Result<()> {
+    match &mut expr.node {
+        Expression::Literal(Literal::Decimal(text)) => {
+            let value: f64 = text.parse().expect("decimal token is a number");
+            if value.is_infinite() || value == 0.0 && text.contains(|ch| matches!(ch, '1'..='9')) {
+                return error(format!("number {text} is out of range for Float"));
+            }
+            *expr = Expr::literal(Literal::Float(std::mem::take(text)));
+        }
+        Expression::Unary(Unary::Plus | Unary::Minus, value) => {
+            float_literal(value)?;
+            expr.ty.kind = value.ty.kind.clone();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reject a signed number literal that Decimal(38,9) cannot hold exactly.
+fn check_literal(expr: &Expr) -> Result<()> {
+    match &expr.node {
+        Expression::Literal(Literal::Decimal(text)) => {
+            let (whole, fraction) = text.split_once('.').expect("decimal token contains a dot");
+            if whole.trim_start_matches('0').len() > 29 {
+                return error("Decimal literal is out of range for precision 38 and scale 9");
+            }
+            if fraction.trim_end_matches('0').len() > 9 {
+                return error(format!(
+                    "number {text} has more than nine decimal places, so Decimal cannot hold it exactly. Use float({text}) if an approximate value is acceptable"
+                ));
+            }
+            Ok(())
+        }
+        Expression::Unary(Unary::Plus | Unary::Minus, value) => check_literal(value),
+        _ => Ok(()),
     }
 }
 

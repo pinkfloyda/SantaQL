@@ -595,7 +595,6 @@ impl Parser {
             }
             Token::Number(raw, decimal) => {
                 let literal = if decimal {
-                    check_decimal_literal(&raw)?;
                     Literal::Decimal(raw)
                 } else {
                     Literal::Integer(
@@ -686,22 +685,4 @@ impl Parser {
             }
         }
     }
-}
-
-fn check_decimal_literal(literal: &str) -> Result<()> {
-    let (whole, fraction) = literal
-        .split_once('.')
-        .expect("decimal token contains a dot");
-    let whole = whole.trim_start_matches('0');
-    let rounds_out_of_range = whole.len() == 29
-        && whole.bytes().all(|digit| digit == b'9')
-        && fraction
-            .as_bytes()
-            .get(9)
-            .is_some_and(|digit| *digit >= b'5')
-        && fraction.as_bytes()[..9].iter().all(|digit| *digit == b'9');
-    if whole.len() > 29 || rounds_out_of_range {
-        return error("Decimal literal is out of range for precision 38 and scale 9");
-    }
-    Ok(())
 }

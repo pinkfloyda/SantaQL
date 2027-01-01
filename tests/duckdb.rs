@@ -4365,3 +4365,66 @@ fn a_replaced_csv_cannot_resniff_around_a_ragged_record() {
         "{error}"
     );
 }
+
+#[test]
+fn number_literals_are_never_rounded_silently() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("N.csv"),
+        "id,x,f\n1,2.5,1e-10\n2,2.5,5e-10\n3,2.5,1.0\n4,2.5,2.5e-7\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("N.schema.json"),
+        r#"{"id":"Integer","x":"Decimal","f":"Float"}"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (predicate, ids) in [
+        ("f < 0.0000000002", vec![1]),
+        ("0.0000000002 > f", vec![1]),
+        ("f > 0.0000000004", vec![2, 3, 4]),
+        ("f == 0.0000000001", vec![1]),
+        ("-f == -0.0000000001", vec![1]),
+        ("f > -(0.0000000001)", vec![1, 2, 3, 4]),
+        // Trailing zeros do not need more than nine decimal places.
+        ("x == 2.500000000000", vec![1, 2, 3, 4]),
+    ] {
+        let rows = db
+            .run(&format!("N | filter {predicate} {{ id }} | order by id"))
+            .unwrap();
+        let expected: Vec<Value> = ids.into_iter().map(|id| json!({ "id": id })).collect();
+        assert_eq!(rows, expected, "{predicate}");
+    }
+    let rows = db
+        .run(
+            "N | filter id == 1 { product: f * 0.0000000001, ratio: f / 0.0000000004,
+              items: [f, 0.0000000003], call: float(0.00000000025), fixed: x / float(0.0000000004) }",
+        )
+        .unwrap();
+    // The expected values are the same binary64 operations in Rust.
+    assert_eq!(rows[0]["product"].as_f64(), Some(1e-10 * 0.0000000001));
+    assert_eq!(rows[0]["ratio"].as_f64(), Some(1e-10 / 0.0000000004));
+    assert_eq!(rows[0]["items"][1].as_f64(), Some(0.0000000003));
+    assert_eq!(rows[0]["call"].as_f64(), Some(0.00000000025));
+    assert_eq!(rows[0]["fixed"].as_f64(), Some(2.5 / 0.0000000004));
+    for query in [
+        "N { y: x / 0.0000000004 }",
+        "N { y: id / -0.0000000004 }",
+        "N | filter x > 0.0000000004",
+        "N { y: 0.0000000001 }",
+        "N { y: [x, 0.0000000001] }",
+        "N { y: f * (x + 0.0000000001) }",
+        "N { y: decimal(1.0000000001) }",
+        "N | stats { y: sum(0.0000000001) }",
+    ] {
+        let error = db.run(query).unwrap_err().to_string();
+        assert!(
+            error.contains("more than nine decimal places"),
+            "{query}: {error}"
+        );
+    }
+    let tiny = format!("N {{ y: f * 0.{}1 }}", "0".repeat(400));
+    let error = db.run(&tiny).unwrap_err().to_string();
+    assert!(error.contains("out of range for Float"), "{error}");
+}

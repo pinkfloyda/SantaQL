@@ -184,6 +184,8 @@ pub enum Literal {
     Boolean(bool),
     Integer(i64),
     Decimal(String),
+    /// A number written beside a Float operand, in its original spelling.
+    Float(String),
     String(String),
 }
 
@@ -194,6 +196,7 @@ impl Literal {
             Self::Boolean(_) => Type::new(Kind::Boolean, false),
             Self::Integer(_) => Type::new(Kind::Integer, false),
             Self::Decimal(_) => Type::new(Kind::Decimal, false),
+            Self::Float(_) => Type::new(Kind::Float, false),
             Self::String(_) => Type::new(Kind::String, false),
         }
     }
@@ -481,7 +484,7 @@ impl Expr {
                 Literal::Null => write!(f, "null")?,
                 Literal::Boolean(value) => write!(f, "{value}")?,
                 Literal::Integer(value) => write!(f, "{value}")?,
-                Literal::Decimal(value) => write!(f, "{value}")?,
+                Literal::Decimal(value) | Literal::Float(value) => write!(f, "{value}")?,
                 Literal::String(value) => write!(f, "{value:?}")?,
             },
             Expression::Literal(value) => write!(f, "{value:?}")?,

@@ -948,7 +948,7 @@ impl Translator<'_> {
                 Literal::Null => "NULL".into(),
                 Literal::Boolean(value) => value.to_string(),
                 Literal::Integer(value) => cast(&string(&value.to_string()), &expr.ty),
-                Literal::Decimal(value) => cast(&string(value), &expr.ty),
+                Literal::Decimal(value) | Literal::Float(value) => cast(&string(value), &expr.ty),
                 Literal::String(value) => string(value),
             },
             Expression::Ref(binding) => match scope.refs.get(binding) {

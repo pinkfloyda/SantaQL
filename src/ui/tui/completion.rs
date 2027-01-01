@@ -45,15 +45,7 @@ impl Completion {
             return None;
         }
         let frames = open_frames(&tokens);
-        let in_query = frames.iter().rev().find_map(|&open| {
-            (tokens[open].is('(')
-                && open > 0
-                && tokens[open - 1].keyword("collect")
-                && tokens.get(open + 1).is_none_or(|token| {
-                    token.name().is_some_and(|name| catalog.contains_key(name))
-                }))
-            .then_some(open + 1)
-        });
+        let in_query = collect_start(&tokens, &frames, catalog);
         let start = in_query.unwrap_or(0);
         let current = &tokens[start..];
         let in_projection = frames.last().is_some_and(|&open| tokens[open].is('{'));
@@ -72,6 +64,24 @@ impl Completion {
             let scope = scope(draft, &tokens, &frames, start, catalog);
             let receiver = receiver_before(draft, &tokens[..tokens.len() - 1])?;
             fields(object_fields(&scope.resolve(receiver)?.kind)?)
+        } else if last.is_some_and(|token| token.is('('))
+            && let Some(function) = tokens.iter().rev().nth(1).and_then(Token::name)
+            && matches!(function, "sum" | "avg" | "min" | "max" | "count")
+        {
+            let scope = scope(draft, &tokens, &frames, start, catalog);
+            if !scope.stats {
+                return None;
+            }
+            scope
+                .fields
+                .iter()
+                .filter(|field| match function {
+                    "sum" | "avg" => field.ty.numeric(),
+                    "min" | "max" => field.ty.ordered_scalar(),
+                    _ => true,
+                })
+                .map(|field| suggestion(display_name(&field.name), format!("{:#}", field.ty)))
+                .collect()
         } else if in_projection || is_field_stage(current) {
             let scope = scope(draft, &tokens, &frames, start, catalog);
             if scope.stats && last.is_some_and(|token| token.is(':')) {
@@ -301,6 +311,18 @@ impl Scope {
     }
 }
 
+fn collect_start(tokens: &[Token], frames: &[usize], catalog: &Catalog) -> Option<usize> {
+    frames.iter().rev().find_map(|&open| {
+        (tokens[open].is('(')
+            && open > 0
+            && tokens[open - 1].keyword("collect")
+            && tokens
+                .get(open + 1)
+                .is_none_or(|token| token.name().is_some_and(|name| catalog.contains_key(name))))
+        .then_some(open + 1)
+    })
+}
+
 fn scope(
     draft: &str,
     tokens: &[Token],
@@ -351,6 +373,12 @@ fn scope(
         stats: aggregation,
         ..Scope::default()
     };
+    if start >= 2 {
+        let parent = &tokens[..start - 2];
+        let parent_frames = open_frames(parent);
+        let parent_start = collect_start(parent, &parent_frames, catalog).unwrap_or(0);
+        scope.aliases = self::scope(draft, parent, &parent_frames, parent_start, catalog).aliases;
+    }
     for alias in header.windows(3).filter_map(list_alias) {
         if let Ok(plan) = bind(&format!(
             "{probe} {{ completionAlias: {} }}",
@@ -612,5 +640,15 @@ mod tests {
         assert!(options("Hotel { name: 'rooms.").is_empty());
         assert!(options("Hotel { n: 1.").is_empty());
         assert_eq!(options("`Hotel archive` {"), ["name"]);
+    }
+
+    #[test]
+    fn collect_outer_alias_and_aggregate_argument_are_suggested() {
+        assert!(
+            options("Hotel [h] { archive: collect(Booking | filter hotelId == h.")
+                .contains(&"id".into())
+        );
+        assert_eq!(options("Booking | stats { total: sum(ni"), ["nights"]);
+        assert!(!options("Booking | stats { total: sum(").contains(&"kind".into()));
     }
 }

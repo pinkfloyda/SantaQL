@@ -9,7 +9,7 @@ use std::{
 use serde::de::{Deserializer as _, Error as _, SeqAccess, Visitor};
 use serde_json::Value;
 
-use super::{IntegerInput, RegistrationError, decimal_text_fits, io_error};
+use super::{IntegerInput, decimal_text_fits, io_error};
 use crate::{
     Error, Result, error,
     plan::{Field, Kind, Schema, TimestampPrecision, Type},
@@ -31,22 +31,25 @@ pub(super) fn read_sidecar(sidecar: &Path) -> Result<Option<Schema>> {
 pub(super) fn read(
     path: &Path,
     sample: Option<usize>,
-) -> std::result::Result<(Schema, Option<IntegerInput>), RegistrationError> {
-    let sidecar = path.with_extension("schema.json");
-    if let Some(schema) = read_sidecar(&sidecar)? {
-        return Ok((schema, Some(IntegerInput::Declared)));
-    }
+) -> Result<(Schema, Option<IntegerInput>, &'static str)> {
     let mut input = BufReader::new(File::open(path).map_err(io_error(path))?);
+    let has_bom = input
+        .fill_buf()
+        .map_err(io_error(path))?
+        .starts_with(b"\xef\xbb\xbf");
+    if has_bom {
+        input.consume(3);
+    }
+    let sidecar = path.with_extension("schema.json");
+    let array = starts_with_array(&mut input).map_err(io_error(path))?;
+    // In auto mode DuckDB can identify a BOM-prefixed array as one record.
+    let format = if has_bom && array { "array" } else { "auto" };
+    if let Some(schema) = read_sidecar(&sidecar)? {
+        return Ok((schema, Some(IntegerInput::Declared), format));
+    }
     let mut schema = Type::object(Vec::new(), false);
-    let source_error = |error: serde_json::Error| {
-        let cause = Error(format!("{}: {error}", path.display()));
-        if error.is_data() {
-            RegistrationError::InvalidJsonSchema(cause)
-        } else {
-            RegistrationError::Invalid(cause)
-        }
-    };
-    if starts_with_array(&mut input).map_err(io_error(path))? {
+    let source_error = |error: serde_json::Error| Error(format!("{}: {error}", path.display()));
+    if array {
         let mut complete = false;
         let mut parser = serde_json::Deserializer::from_reader(input);
         let result = parser.deserialize_seq(ArrayRows {
@@ -67,12 +70,8 @@ pub(super) fn read(
                 value => vec![value],
             };
             for record in records.into_iter().take(remaining) {
-                add_record(&mut schema, record).map_err(|error| {
-                    RegistrationError::InvalidJsonSchema(Error(format!(
-                        "{}: {error}",
-                        path.display()
-                    )))
-                })?;
+                add_record(&mut schema, record)
+                    .map_err(|error| Error(format!("{}: {error}", path.display())))?;
                 remaining -= 1;
             }
             if remaining == 0 {
@@ -82,13 +81,13 @@ pub(super) fn read(
     }
     let fields = object(schema)?;
     if fields.is_empty() {
-        return Err(RegistrationError::InvalidJsonSchema(Error(format!(
+        return error(format!(
             "{}: cannot infer row fields; add {}",
             path.display(),
             sidecar.display()
-        ))));
+        ));
     }
-    Ok((fields, sample.map(|_| IntegerInput::Sampled)))
+    Ok((fields, sample.map(|_| IntegerInput::Sampled), format))
 }
 
 fn starts_with_array(input: &mut impl BufRead) -> std::io::Result<bool> {

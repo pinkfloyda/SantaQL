@@ -1,5 +1,6 @@
 //! Local file catalog and execution using an embedded DuckDB connection.
 
+mod csv_input;
 mod json_schema;
 mod sql;
 
@@ -7,12 +8,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::SystemTime,
 };
 
 use duckdb::{
     Connection,
-    arrow::datatypes::{DataType, TimeUnit},
+    arrow::datatypes::{DataType, Fields, TimeUnit},
 };
 use serde::ser::{SerializeSeq, Serializer as _};
 use serde_json::Value;
@@ -39,17 +44,22 @@ struct Source {
     path: PathBuf,
     reader: Reader,
     decimal_input: DecimalInput,
-    inline_scan: bool,
 }
 
 enum Reader {
     Fixed(String),
+    Parquet {
+        sql: String,
+        stamp: Option<FileStamp>,
+        fields: Fields,
+    },
     JsonTokens {
         reader: String,
         integer_input: Option<IntegerInput>,
     },
     Csv {
-        stamp: Option<(u64, SystemTime)>,
+        dialect: csv_input::Dialect,
+        stamp: Option<FileStamp>,
         fixed: String,
         fallback: String,
         sampled: bool,
@@ -59,10 +69,13 @@ enum Reader {
 }
 
 impl Source {
-    fn reader(&self) -> (&str, Option<&BTreeSet<String>>) {
-        match &self.reader {
-            Reader::Fixed(sql) | Reader::JsonTokens { reader: sql, .. } => (sql, None),
+    fn reader(&self) -> Result<(&str, Option<&BTreeSet<String>>)> {
+        Ok(match &self.reader {
+            Reader::Fixed(sql)
+            | Reader::Parquet { sql, .. }
+            | Reader::JsonTokens { reader: sql, .. } => (sql, None),
             Reader::Csv {
+                dialect,
                 stamp,
                 fixed,
                 fallback,
@@ -70,19 +83,54 @@ impl Source {
                 inferred_numbers,
                 ..
             } => {
-                if stamp.is_some() && csv_stamp(&self.path) == *stamp {
+                if stamp.is_some() && file_stamp(&self.path) == *stamp {
                     (fixed, sampled.then_some(inferred_numbers))
                 } else {
+                    dialect.validate_replacement(&self.path)?;
                     (fallback, Some(inferred_numbers))
                 }
             }
+        })
+    }
+
+    fn parquet_fields(&self) -> Option<&Fields> {
+        // If a registered file was replaced, lower the query with guarded
+        // casts until the source is registered again.
+        match &self.reader {
+            Reader::Parquet { stamp, fields, .. }
+                if stamp.is_some() && file_stamp(&self.path) == *stamp =>
+            {
+                Some(fields)
+            }
+            _ => None,
         }
     }
 }
 
-fn csv_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let metadata = fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok()?,
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +154,7 @@ enum RegistrationError {
     Invalid(Error),
     UnsupportedParquetSchema(Error),
     InvalidJsonSchema(Error),
+    InvalidCsv(Error),
 }
 
 impl From<Error> for RegistrationError {
@@ -119,7 +168,8 @@ impl RegistrationError {
         match self {
             Self::Invalid(error)
             | Self::UnsupportedParquetSchema(error)
-            | Self::InvalidJsonSchema(error) => error,
+            | Self::InvalidJsonSchema(error)
+            | Self::InvalidCsv(error) => error,
         }
     }
 }
@@ -148,7 +198,7 @@ impl Database {
         Self::load_folder(path.as_ref(), sample, false).map(|(database, _)| database)
     }
 
-    /// Load usable sources and report JSON or Parquet files with unusable schemas.
+    /// Load usable sources and report incompatible JSON, Parquet, or CSV files.
     /// Other errors, including duplicate source names, still stop the load.
     pub fn open_folder_skipping_unsupported(
         path: impl AsRef<Path>,
@@ -203,7 +253,10 @@ impl Database {
                 Err(RegistrationError::UnsupportedParquetSchema(error)) if skip_unsupported => {
                     warnings.push(error)
                 }
-                Err(RegistrationError::InvalidJsonSchema(error)) if skip_unsupported => {
+                Err(
+                    RegistrationError::InvalidJsonSchema(error)
+                    | RegistrationError::InvalidCsv(error),
+                ) if skip_unsupported => {
                     warnings.push(Error(error.0.clone()));
                     database.unavailable.insert(name.into(), error);
                 }
@@ -231,7 +284,9 @@ impl Database {
         let format = Format::of(path)
             .ok_or_else(|| Error(format!("unsupported file format: {}", path.display())))?;
         match self.register(name, path, format, sample) {
-            Err(RegistrationError::InvalidJsonSchema(error)) => {
+            Err(
+                RegistrationError::InvalidJsonSchema(error) | RegistrationError::InvalidCsv(error),
+            ) => {
                 self.unavailable.insert(name.into(), Error(error.0.clone()));
                 Err(error)
             }
@@ -258,36 +313,40 @@ impl Database {
             .to_str()
             .ok_or_else(|| Error(format!("path must be valid UTF-8: {}", path.display())))?;
         let filename = sql::string(&literal_glob(path_text));
-        let (reader, schema, decimal_input, inline_scan) = match format {
+        let (reader, schema, decimal_input) = match format {
             Format::Csv => {
-                let (reader, schema) = self.csv_source(&path, &filename, sample)?;
-                (reader, schema, DecimalInput::Csv, false)
+                let (reader, schema) = self
+                    .csv_source(&path, &filename, sample)
+                    .map_err(RegistrationError::InvalidCsv)?;
+                (reader, schema, DecimalInput::Csv)
             }
             Format::Parquet => {
-                let reader = format!("read_parquet({filename})");
-                let (schema, inline_scan) = self.inspect_parquet(&reader, &path)?;
+                let stamp = file_stamp(&path);
+                let sql = format!("read_parquet({filename})");
+                let (schema, fields) = self.inspect_parquet(&sql, &path)?;
                 (
-                    Reader::Fixed(reader),
+                    Reader::Parquet { sql, stamp, fields },
                     schema,
                     DecimalInput::Native,
-                    inline_scan,
                 )
             }
             Format::Json => {
-                let (schema, integer_input) = json_schema::read(&path, sample)?;
+                let (schema, integer_input, format) = json_schema::read(&path, sample)
+                    .map_err(RegistrationError::InvalidJsonSchema)?;
                 validate_schema(&schema).map_err(|error| {
                     RegistrationError::InvalidJsonSchema(Error(format!("{path_text}: {error}")))
                 })?;
-                let reader = if schema
-                    .iter()
-                    .any(|field| sql::json_needs_tokens(&field.ty, integer_input.is_some()))
+                let reader = if integer_input.is_some()
+                    || schema
+                        .iter()
+                        .any(|field| sql::json_needs_tokens(&field.ty, false))
                 {
                     let shared_tokens = schema.iter().any(|field| {
                         field.ty.kind != Kind::Integer
                             && sql::json_needs_tokens(&field.ty, integer_input.is_some())
                     });
                     Reader::JsonTokens {
-                        reader: sql::json_token_reader(&filename, path_text, shared_tokens),
+                        reader: sql::json_token_reader(&filename, path_text, format, shared_tokens),
                         integer_input,
                     }
                 } else {
@@ -302,11 +361,11 @@ impl Database {
                         })
                         .collect::<Vec<_>>();
                     Reader::Fixed(format!(
-                        "read_json({filename}, columns = {{{}}}, records = true)",
+                        "read_json({filename}, format = '{format}', columns = {{{}}}, records = true)",
                         columns.join(", ")
                     ))
                 };
-                (reader, schema, DecimalInput::Declared, false)
+                (reader, schema, DecimalInput::Declared)
             }
         };
         validate_schema(&schema)?;
@@ -318,7 +377,6 @@ impl Database {
                 path,
                 reader,
                 decimal_input,
-                inline_scan,
             },
         );
         Ok(())
@@ -330,19 +388,19 @@ impl Database {
         filename: &str,
         sample: Option<usize>,
     ) -> Result<(Reader, Schema)> {
-        let stamp = csv_stamp(path);
+        let stamp = file_stamp(path);
         let sample_size = sample.map_or(-1, |rows| rows as i64);
         // DuckDB's Integer and Double inference treats zero-padded values as
         // identifiers, while its Decimal candidate accepts them as numbers.
         let options = format!(
-            "{filename}, header = true, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
+            "{filename}, header = true, skip = 0, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
         );
         let sniff = format!(
             "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, \
              to_json(list_transform(Columns, lambda col: [col.name, col.type]))::VARCHAR \
              FROM sniff_csv({options})"
         );
-        let (delimiter, quote, escape, newline, comment, skip, columns) = self
+        let detected = self
             .connection
             .query_row(&sniff, [], |row| {
                 Ok((
@@ -355,14 +413,29 @@ impl Database {
                     row.get::<_, String>(6)?,
                 ))
             })
-            .map_err(duckdb_error)
-            .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+            .map_err(duckdb_error);
+        let (delimiter, quote, escape, newline, comment, skip, columns) = match detected {
+            Ok(detected) => detected,
+            Err(error) => {
+                csv_input::Dialect::detected(",", "\"", "", "")?.validate(path, None)?;
+                return Err(Error(format!("{}: {error}", path.display())));
+            }
+        };
         let detected: Vec<[String; 2]> = serde_json::from_str(&columns).map_err(|error| {
             Error(format!(
                 "{}: invalid detected CSV columns: {error}",
                 path.display()
             ))
         })?;
+        let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, &comment)
+            .map_err(|error| Error(format!("{}: {error}", path.display())))?;
+        dialect.validate(path, Some(detected.len()))?;
+        if skip != 0 {
+            return error(format!(
+                "{}: CSV dialect inference would skip {skip} records before the header",
+                path.display()
+            ));
+        }
         let mut schema = detected
             .into_iter()
             .map(|[name, physical]| {
@@ -449,15 +522,25 @@ impl Database {
             .map(|field| column(field, true))
             .collect::<Vec<_>>()
             .join(", ");
+        let option = |value: &str| sql::string(if value == "(empty)" { "" } else { value });
+        let options = format!(
+            "{options}, delim = {}, quote = {}, escape = {}, comment = {}",
+            option(&delimiter),
+            option(&quote),
+            option(&escape),
+            option(&comment)
+        );
         let fallback = if overrides.is_empty() {
             format!("read_csv_auto({options})")
         } else {
             format!("read_csv_auto({options}, types = {{{overrides}}})")
         };
-        let option = |value: &str| sql::string(if value == "(empty)" { "" } else { value });
+        // With auto-detect disabled DuckDB consumes the first physical line
+        // as the header. Skip only leading blank lines confirmed from input.
+        let leading_blank_lines = csv_input::leading_blank_lines(path)?;
         let fixed = format!(
             "read_csv({filename}, auto_detect = false, header = true, delim = {}, quote = {}, \
-             escape = {}, new_line = {}, comment = {}, skip = {skip}, columns = {{{types}}})",
+             escape = {}, new_line = {}, comment = {}, skip = {leading_blank_lines}, columns = {{{types}}})",
             option(&delimiter),
             option(&quote),
             option(&escape),
@@ -466,6 +549,7 @@ impl Database {
         );
         Ok((
             Reader::Csv {
+                dialect,
                 stamp,
                 fixed,
                 fallback,
@@ -481,7 +565,7 @@ impl Database {
         &self,
         source: &str,
         path: &Path,
-    ) -> std::result::Result<(Schema, bool), RegistrationError> {
+    ) -> std::result::Result<(Schema, Fields), RegistrationError> {
         let read_error = |error| Error(format!("{}: {}", path.display(), duckdb_error(error)));
         let mut statement = self
             .connection
@@ -500,10 +584,7 @@ impl Database {
                     path.display()
                 )))
             })?;
-        let inline_scan = fields
-            .iter()
-            .all(|field| total_parquet_cast(field.data_type()));
-        Ok((schema, inline_scan))
+        Ok((schema, fields.clone()))
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -534,18 +615,47 @@ impl Database {
 
     /// Serialize one row at a time, buffering the final JSON until the query succeeds.
     pub fn execute_json(&self, plan: &Plan) -> Result<(String, usize)> {
+        self.serialize_json(plan, || Ok(()))
+    }
+
+    pub fn interrupt_handle(&self) -> Arc<duckdb::InterruptHandle> {
+        self.connection.interrupt_handle()
+    }
+
+    pub fn execute_json_cancellable(
+        &self,
+        plan: &Plan,
+        cancelled: &AtomicBool,
+    ) -> Result<(String, usize)> {
+        self.serialize_json(plan, || {
+            if cancelled.load(Ordering::Relaxed) {
+                error("Query cancelled.")
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn serialize_json(
+        &self,
+        plan: &Plan,
+        check_cancel: impl Fn() -> Result<()>,
+    ) -> Result<(String, usize)> {
+        check_cancel()?;
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::pretty(&mut output);
         let serialize_error = |error| Error(format!("could not serialize query result: {error}"));
         let mut sequence = serializer.serialize_seq(None).map_err(serialize_error)?;
         let mut count = 0;
         self.for_each_json_row(plan, |text| {
+            check_cancel()?;
             sequence
                 .serialize_element(&parse_result_row(text)?)
                 .map_err(serialize_error)?;
             count += 1;
             Ok(())
         })?;
+        check_cancel()?;
         sequence.end().map_err(serialize_error)?;
         let text = String::from_utf8(output)
             .map_err(|error| Error(format!("invalid UTF-8 in serialized result: {error}")))?;
@@ -700,9 +810,15 @@ fn total_parquet_cast(ty: &DataType) -> bool {
         | Date32
         | Timestamp(_, None)
         | Timestamp(TimeUnit::Microsecond, Some(_)) => true,
-        List(item) | ListView(item) | LargeList(item) | LargeListView(item) => {
-            total_parquet_cast(item.data_type())
+        Decimal128(precision, scale) | Decimal256(precision, scale) => {
+            // Both sides of the decimal point must fit DECIMAL(38,9).
+            (0..=9).contains(scale) && i16::from(*precision) - i16::from(*scale) <= 29
         }
+        List(item)
+        | ListView(item)
+        | LargeList(item)
+        | LargeListView(item)
+        | FixedSizeList(item, _) => total_parquet_cast(item.data_type()),
         Struct(fields) => {
             !fields.is_empty()
                 && fields

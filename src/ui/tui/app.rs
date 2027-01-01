@@ -1,7 +1,11 @@
 use std::{
     ops::Range,
     path::PathBuf,
-    sync::mpsc::{Receiver, Sender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, TryRecvError},
+    },
     time::Instant,
 };
 
@@ -212,6 +216,15 @@ struct Busy {
     started: Instant,
     label: String,
     tab_id: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Busy {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
 }
 
 pub(super) struct App {
@@ -224,12 +237,13 @@ pub(super) struct App {
     busy: Option<Busy>,
     jobs: Sender<Job>,
     responses: Receiver<Update>,
+    interrupt: Arc<duckdb::InterruptHandle>,
     disconnected: bool,
 }
 
 impl App {
     pub fn new() -> Result<Self> {
-        let (jobs, responses) = session::start()?;
+        let (jobs, responses, interrupt) = session::start()?;
         Ok(Self {
             tabs: Tabs::default(),
             focus: Focus::Command,
@@ -240,6 +254,7 @@ impl App {
             busy: None,
             jobs,
             responses,
+            interrupt,
             disconnected: false,
         })
     }
@@ -307,7 +322,15 @@ impl App {
                     self.panel_mut().error("The session worker stopped.");
                     return true;
                 }
-                Err(_) => return changed,
+                Err(_) => {
+                    // An interrupt immediately before DuckDB starts may be
+                    // cleared by startup. Retry until the worker acknowledges.
+                    // No new job can start while this cancellation is pending.
+                    if self.busy.as_ref().is_some_and(Busy::cancelled) {
+                        self.interrupt.interrupt();
+                    }
+                    return changed;
+                }
             }
         }
     }
@@ -336,7 +359,11 @@ impl App {
                 if let Some(busy) = self.busy.take()
                     && let Some(panel) = self.destination(busy.tab_id)
                 {
-                    panel.results(result);
+                    if busy.cancelled() {
+                        panel.status = "Query cancelled.".into();
+                    } else {
+                        panel.results(result);
+                    }
                 }
             }
         }
@@ -394,6 +421,15 @@ impl App {
                 }
             }
             KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => self.close_current(),
+            KeyCode::Char('g') if key.modifiers == KeyModifiers::CONTROL => {
+                if let Some(busy) = &mut self.busy
+                    && let Some(flag) = &busy.cancel
+                {
+                    flag.store(true, Ordering::Relaxed);
+                    busy.label = "Cancelling query".into();
+                    self.interrupt.interrupt();
+                }
+            }
             KeyCode::Char('l') if ctrl => self.clear(),
             KeyCode::Char('r') if ctrl => self.run_draft(),
             KeyCode::Char('t') if ctrl => self.tab_action(TabAction::New),
@@ -732,8 +768,8 @@ impl App {
         if draft.trim().is_empty() {
             tab.panel.error("Enter a SantaQL query first.");
         } else {
-            let status = format!("Running Query {}", tab.id);
-            self.submit(Job::Query(draft), status);
+            let status = format!("Running Query {} · Ctrl+G to cancel", tab.id);
+            self.submit(Job::Query(draft, Arc::default()), status);
         }
     }
 
@@ -746,12 +782,17 @@ impl App {
         if self.busy.is_some() {
             return;
         }
+        let cancel = match &job {
+            Job::Query(_, flag) => Some(Arc::clone(flag)),
+            Job::Load(_) => None,
+        };
         match self.jobs.send(job) {
             Ok(()) => {
                 self.busy = Some(Busy {
                     started: Instant::now(),
                     label,
                     tab_id: self.tabs.current().map(|tab| tab.id),
+                    cancel,
                 })
             }
             Err(_) => self.panel_mut().error("The session worker stopped."),
@@ -884,6 +925,7 @@ mod tests {
             started: Instant::now(),
             label: "Running query".into(),
             tab_id: Some(tab_id),
+            cancel: Some(Arc::default()),
         }
     }
 
@@ -1033,5 +1075,28 @@ mod tests {
         ))));
         assert!(matches!(app.panel().output, Output::Results));
         assert_eq!(app.tabs.current().unwrap().id, 3);
+    }
+
+    #[test]
+    fn cancelling_discards_a_completion_already_queued_for_another_tab() {
+        let mut app = App::new().unwrap();
+        app.tab_action(TabAction::New);
+        app.panel_mut().last_results = Some("[1]".into());
+        app.busy = Some(running(1));
+        app.tab_action(TabAction::New);
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+            &Areas::default(),
+        );
+        assert!(app.active());
+        app.update(Update::Results(Ok(QueryResults {
+            json: "[42]".into(),
+            rows: 1,
+            elapsed: Default::default(),
+        })));
+        assert!(app.panel().last_results.is_none());
+        app.tab_action(TabAction::Select(1));
+        assert_eq!(app.panel().last_results.as_deref(), Some("[1]"));
+        assert_eq!(app.status(), "Query cancelled.");
     }
 }

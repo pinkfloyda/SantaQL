@@ -4,9 +4,9 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 ## Get the CLI
 
-**v0.0.10**
+**v0.0.11**
 
-Download the [v0.0.10 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.10/santaql-0.0.10-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.10). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.11 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.11/santaql-0.0.11-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.11). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
 
 ### Direct install with curl
 
@@ -15,7 +15,7 @@ On Apple Silicon, this downloads the release over HTTPS, verifies the checksum, 
 ```sh
 (
   set -eu
-  version=0.0.10
+  version=0.0.11
   package="santaql-${version}-macos-arm64"
   release="https://github.com/pinkfloyda/SantaQL/releases/download/v${version}"
   install_dir="${SANTAQL_INSTALL_DIR:-$HOME/.local/bin}"
@@ -41,7 +41,7 @@ The Linux archives bundle DuckDB and include the hotel and NYC flights samples. 
 ```sh
 (
   set -eu
-  version=0.0.10
+  version=0.0.11
   case "$(uname -m)" in
     x86_64) arch=x86_64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -76,7 +76,7 @@ For an existing Homebrew installation, run `brew update && brew upgrade pinkfloy
 With a Rust toolchain and a C++ compiler, you can build and install from [crates.io](https://crates.io/crates/santaql).
 
 ```sh
-cargo install santaql --version 0.0.10 --locked
+cargo install santaql --version 0.0.11 --locked
 ```
 
 Build from a checkout with a Rust toolchain and a C++ compiler.
@@ -148,7 +148,7 @@ In Normal mode, cuts and yanks use the same paste buffer. Use `d$` to cut to the
 - Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.
 - Press Up and Down at the command prompt to browse history. Enter reruns the selected command.
 
-Ctrl+D closes the active tab and Esc clears the command prompt. Results wrap to the output pane width. Drag or Shift-click to select a range, then right-click to copy it. Ctrl+A, Ctrl+C, and Ctrl+V select all, copy, and paste. On macOS, Command+A, Command+C, and Command+V also work when the terminal forwards them. Interactive loads sample CSV and JSON for schema inference. Queries still read all rows.
+Ctrl+G cancels the active query and preserves the last completed result. Ctrl+D closes the active tab and Esc clears the command prompt. Results wrap to the output pane width. Drag or Shift-click to select a range, then right-click to copy it. Ctrl+A, Ctrl+C, and Ctrl+V select all, copy, and paste. On macOS, Command+A, Command+C, and Command+V also work when the terminal forwards them. Interactive loads sample CSV and JSON for schema inference. Queries still read all rows.
 
 Tabs have separate drafts and results and share the loaded catalog.
 Press Tab after `load` to complete a folder or data file, or after `schema` to complete a loaded table name.

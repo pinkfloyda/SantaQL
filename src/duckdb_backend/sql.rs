@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
+use duckdb::arrow::datatypes::DataType;
+
 use crate::{Error, Result, plan::*};
 
-use super::{DecimalInput, IntegerInput, Reader, Source, decimal_text_fits};
+use super::{DecimalInput, IntegerInput, Reader, Source, decimal_text_fits, total_parquet_cast};
 
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -16,16 +18,30 @@ pub(super) fn json_needs_tokens(ty: &Type, check_integer: bool) -> bool {
     contains_kind(ty, &Kind::Decimal) || check_integer && contains_kind(ty, &Kind::Integer)
 }
 
-pub(super) fn json_token_reader(filename: &str, path: &str, shared_tokens: bool) -> String {
+pub(super) fn json_token_reader(
+    filename: &str,
+    path: &str,
+    format: &str,
+    shared_tokens: bool,
+) -> String {
     let row_error = string(&format!("{path}: a relation requires JSON objects as rows"));
+    let duplicate = string(&format!("{path}: duplicate key in JSON object"));
     let exact = if shared_tokens {
         format!(", {} AS exact", json_exact("json"))
     } else {
         String::new()
     };
     format!(
-        "(SELECT json AS raw{exact} FROM read_json_objects({filename})
-          WHERE CASE WHEN json_type(json) = 'OBJECT' THEN true ELSE error({row_error}) END)"
+        "(SELECT json AS raw{exact} FROM read_json_objects({filename}, format = '{format}')
+          WHERE CASE
+              WHEN json_type(json) <> 'OBJECT' THEN error({row_error})
+              WHEN CASE WHEN contains(json::VARCHAR, ',') THEN CASE
+                  WHEN len(json_keys(json)) <> list_unique(json_keys(json)) THEN true
+                  WHEN strpos(substr(json::VARCHAR, 2), '{{') > 0 THEN
+                      list_contains(list_transform(json_extract(json, '$..*'), lambda child:
+                          len(json_keys(child)) <> list_unique(json_keys(child))), true)
+                  ELSE false END ELSE false END THEN error({duplicate})
+              ELSE true END)"
     )
 }
 
@@ -262,7 +278,12 @@ impl Translator<'_> {
         };
         self.sources
             .get(name)
-            .is_some_and(|source| source.inline_scan)
+            .and_then(Source::parquet_fields)
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .all(|field| total_parquet_cast(field.data_type()))
+            })
             && self.catalog.get(name) == Some(&plan.schema)
     }
 
@@ -322,7 +343,10 @@ impl Translator<'_> {
                     .sources
                     .get(name)
                     .ok_or_else(|| Error(format!("source {name:?} is not registered")))?;
-                let (reader, inferred_numbers) = source.reader();
+                let (reader, inferred_numbers) = source.reader()?;
+                let physical = source
+                    .parquet_fields()
+                    .filter(|_| self.catalog.get(name) == Some(&plan.schema));
                 let fields = plan
                     .schema
                     .iter()
@@ -355,7 +379,11 @@ impl Translator<'_> {
                             cast(&value, &field.ty)
                         } else {
                             let path = format!("{name}.{}", field.name);
-                            let converted = self.scan_value(&value, &field.ty, source.decimal_input, &path);
+                            let data_type = physical
+                                .and_then(|fields| fields.find(&field.name))
+                                .map(|(_, field)| field.data_type());
+                            let converted =
+                                self.scan_value(&value, &field.ty, source.decimal_input, &path, data_type);
                             if inferred_numbers.is_some_and(|numbers| numbers.contains(&field.name)) {
                                 // A sample or an earlier file version may have
                                 // missed padded identifiers. Check the raw text.
@@ -630,15 +658,36 @@ impl Translator<'_> {
         }
     }
 
-    fn scan_value(&mut self, value: &str, ty: &Type, input: DecimalInput, path: &str) -> String {
-        if input == DecimalInput::Declared || !contains_kind(ty, &Kind::Decimal) {
+    fn scan_value(
+        &mut self,
+        value: &str,
+        ty: &Type,
+        input: DecimalInput,
+        path: &str,
+        physical: Option<&DataType>,
+    ) -> String {
+        if input == DecimalInput::Declared
+            || !contains_kind(ty, &Kind::Decimal)
+            || physical.is_some_and(total_parquet_cast)
+        {
             return cast(value, ty);
         }
         match &ty.kind {
             Kind::Decimal => checked_decimal(value, input, path),
             Kind::List(element) => {
                 let item = self.local();
-                let mapped = self.scan_value(&item, element, input, &format!("{path}[]"));
+                let element_type = match physical {
+                    Some(
+                        DataType::List(item)
+                        | DataType::ListView(item)
+                        | DataType::LargeList(item)
+                        | DataType::LargeListView(item)
+                        | DataType::FixedSizeList(item, _),
+                    ) => Some(item.data_type()),
+                    _ => None,
+                };
+                let mapped =
+                    self.scan_value(&item, element, input, &format!("{path}[]"), element_type);
                 format!("list_transform({value}, lambda {item}: {mapped})")
             }
             Kind::Object(fields) => {
@@ -647,7 +696,13 @@ impl Translator<'_> {
                     .map(|field| {
                         let access = format!("struct_extract({value}, {})", string(&field.name));
                         let path = format!("{path}.{}", field.name);
-                        let item = self.scan_value(&access, &field.ty, input, &path);
+                        let field_type = match physical {
+                            Some(DataType::Struct(fields)) => {
+                                fields.find(&field.name).map(|(_, field)| field.data_type())
+                            }
+                            _ => None,
+                        };
+                        let item = self.scan_value(&access, &field.ty, input, &path, field_type);
                         format!("{} := {item}", ident(&field.name))
                     })
                     .collect::<Vec<_>>()
@@ -668,6 +723,21 @@ impl Translator<'_> {
     ) -> String {
         let value = format!("json_extract_string({exact}, '$')");
         let (expected, converted) = match &ty.kind {
+            Kind::Null | Kind::Boolean if matches!(integer_input, Some(IntegerInput::Sampled)) => {
+                let (kind, target) = if ty.kind == Kind::Null {
+                    ("NULL", "VARCHAR")
+                } else {
+                    ("BOOLEAN", "BOOLEAN")
+                };
+                let message = string(&format!(
+                    "{path}: value does not match sampled {kind}; use full inference or declare the field in a schema sidecar"
+                ));
+                return format!(
+                    "CASE WHEN {raw} IS NULL OR json_type({raw}) = 'NULL' THEN NULL::{target}
+                          WHEN json_type({raw}) = '{kind}' THEN CAST({raw} AS {target})
+                          ELSE error({message}) END"
+                );
+            }
             Kind::Integer if let Some(input) = integer_input => {
                 return checked_integer_text(&value, path, input);
             }
@@ -946,10 +1016,15 @@ impl Translator<'_> {
                     right_sql
                 };
                 if *operator == Binary::Div
-                    && left.ty.kind == Kind::Integer
                     && right.ty.kind == Kind::Integer
+                    && matches!(left.ty.kind, Kind::Integer | Kind::Decimal)
                 {
-                    self.integer_ratio(&left_sql, &right_sql)
+                    let units = if left.ty.kind == Kind::Integer {
+                        format!("CAST({left_sql} AS HUGEINT) * 1000000000")
+                    } else {
+                        format!("CAST({} AS HUGEINT)", integer_units(&left_sql, 9))
+                    };
+                    self.ratio_of_scaled_units(&units, &right_sql)
                 } else if *operator == Binary::Div && expr.ty.kind == Kind::Decimal {
                     let left_scale = numeric_scale(&left.ty);
                     let right_scale = numeric_scale(&right.ty);
@@ -1040,16 +1115,15 @@ impl Translator<'_> {
         })
     }
 
-    fn integer_ratio(&mut self, left: &str, right: &str) -> String {
+    fn ratio_of_scaled_units(&mut self, units: &str, right: &str) -> String {
         let ratio = self.local();
         let (n, d) = (format!("{ratio}.n"), format!("{ratio}.d"));
-        // A scaled i64 numerator needs at most 94 bits, and twice the
-        // remainder needs at most 64. The rounded quotient fits Decimal(38,0).
+        // A scaled Integer and the units of any Decimal(38,9) fit HUGEINT.
+        // For an i64 divisor twice the remainder fits, and rounding cannot
+        // take the quotient beyond the numerator's magnitude.
         bind_value(
             &ratio,
-            &format!(
-                "struct_pack(n := CAST({left} AS HUGEINT) * 1000000000, d := CAST({right} AS HUGEINT))"
-            ),
+            &format!("struct_pack(n := {units}, d := CAST({right} AS HUGEINT))"),
             &format!(
                 "CASE WHEN {n} IS NULL OR {d} IS NULL THEN NULL
                       WHEN {d} = 0 THEN error('division by zero')
@@ -1175,7 +1249,10 @@ impl Translator<'_> {
                     Quotient if ty.kind == Kind::WideInteger => format!(
                         "coalesce(TRY({l} // {r}), error('Overflow in WideInteger quotient'))"
                     ),
-                    Quotient => format!("(CAST({l} AS HUGEINT) // CAST({r} AS HUGEINT))"),
+                    Quotient => format!(
+                        "coalesce(TRY_CAST((CAST({l} AS HUGEINT) // CAST({r} AS HUGEINT)) AS BIGINT),
+                                  error('Overflow in Integer quotient'))"
+                    ),
                     Remainder if ty.kind == Kind::WideInteger => {
                         format!("CASE WHEN {r} = -1 THEN 0::HUGEINT ELSE {l} % {r} END")
                     }
@@ -1417,10 +1494,16 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     // extra rounding in DuckDB's direct float-to-Decimal conversion.
     let text = format!("trim(CAST({value} AS VARCHAR))");
     let decimal = format!("TRY_CAST({text} AS DECIMAL(38,9))");
-    let exact = if matches!(input, DecimalInput::Text | DecimalInput::Csv) {
-        text_fits_scale(&text, 9)
-    } else {
-        format!("TRY(cast_to_type({decimal}, {value})) = {value}")
+    let exact = match input {
+        DecimalInput::Csv => {
+            // An ordinary fixed-point token with at most nine fractional
+            // digits needs only the range check from the cast.
+            let ordinary = string(r"^[+-]?(?:[0-9]+(?:\.[0-9]{0,9})?|\.[0-9]{1,9})$");
+            let check = text_fits_scale(&text, 9);
+            format!("CASE WHEN regexp_full_match({text}, {ordinary}) THEN true ELSE {check} END")
+        }
+        DecimalInput::Text => text_fits_scale(&text, 9),
+        _ => format!("TRY(cast_to_type({decimal}, {value})) = {value}"),
     };
     let hint = if input == DecimalInput::Csv {
         ". Declare this column as String in its schema sidecar for exact identifiers, or as Float if approximation is intended"

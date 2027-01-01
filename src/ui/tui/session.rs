@@ -2,7 +2,11 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::AtomicBool,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +21,7 @@ pub(super) struct Sources {
 
 pub(super) enum Job {
     Load(PathBuf),
-    Query(String),
+    Query(String, Arc<AtomicBool>),
 }
 
 pub(super) enum Update {
@@ -32,7 +36,7 @@ pub(super) struct QueryResults {
     pub elapsed: Duration,
 }
 
-pub(super) fn start() -> Result<(Sender<Job>, Receiver<Update>)> {
+pub(super) fn start() -> Result<(Sender<Job>, Receiver<Update>, Arc<duckdb::InterruptHandle>)> {
     let (jobs, requests) = mpsc::channel();
     let (updates, responses) = mpsc::channel();
     let (ready, started) = mpsc::sync_channel(1);
@@ -49,7 +53,7 @@ pub(super) fn start() -> Result<(Sender<Job>, Receiver<Update>)> {
                     return;
                 }
             };
-            if ready.send(Ok(())).is_err() {
+            if ready.send(Ok(session.database.interrupt_handle())).is_err() {
                 return;
             }
 
@@ -67,7 +71,9 @@ pub(super) fn start() -> Result<(Sender<Job>, Receiver<Update>)> {
                             report,
                         )
                     }
-                    Job::Query(query) => Update::Results(session.query(&query)),
+                    Job::Query(query, cancelled) => {
+                        Update::Results(session.query_with_cancel(&query, &cancelled))
+                    }
                 };
                 if updates.send(update).is_err() {
                     break;
@@ -75,8 +81,8 @@ pub(super) fn start() -> Result<(Sender<Job>, Receiver<Update>)> {
             }
         })
         .map_err(|error| Error(error.to_string()))?;
-    started.recv().map_err(|error| Error(error.to_string()))??;
-    Ok((jobs, responses))
+    let interrupt = started.recv().map_err(|error| Error(error.to_string()))??;
+    Ok((jobs, responses, interrupt))
 }
 
 struct Session {
@@ -164,10 +170,15 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn query(&self, draft: &str) -> Result<QueryResults> {
+        self.query_with_cancel(draft, &AtomicBool::new(false))
+    }
+
+    fn query_with_cancel(&self, draft: &str, cancelled: &AtomicBool) -> Result<QueryResults> {
         let started = Instant::now();
         let plan = self.database.plan(draft)?;
-        let (json, rows) = self.database.execute_json(&plan)?;
+        let (json, rows) = self.database.execute_json_cancellable(&plan, cancelled)?;
         Ok(QueryResults {
             json,
             rows,
@@ -304,7 +315,7 @@ mod tests {
 
     #[test]
     fn files_keep_their_names_across_loads_even_when_one_fails() {
-        let (jobs, responses) = start().unwrap();
+        let (jobs, responses, _) = start().unwrap();
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/travel/hotels/quickstart/data");
         let load = |path: PathBuf| {
@@ -336,7 +347,8 @@ mod tests {
         assert!(sources.schemas.contains_key("Hotel_2_2"));
         assert!(!sources.schemas.contains_key("Bad"));
 
-        jobs.send(Job::Query("Hotel_2 { name }".into())).unwrap();
+        jobs.send(Job::Query("Hotel_2 { name }".into(), Arc::default()))
+            .unwrap();
         let Update::Results(result) = responses.recv().unwrap() else {
             panic!("expected query results");
         };

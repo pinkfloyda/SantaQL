@@ -157,7 +157,10 @@ pub(super) fn run() -> Result<()> {
             write_terminal_output(GREEN, |out| writeln!(out, "{json}"))?;
         }
         Output::Plan => write_terminal_output(BLUE, |out| write!(out, "{plan:#}"))?,
-        Output::Sql => println!("{}", database.sql_script(&plan)?),
+        Output::Sql => {
+            let sql = database.sql_script(&plan)?;
+            write_terminal_output("", |out| writeln!(out, "{sql}"))?;
+        }
         Output::Scan => unreachable!("scan is handled before loading a query"),
     }
     Ok(())
@@ -193,7 +196,8 @@ fn write_terminal_output(
     write_body: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
 ) -> Result<()> {
     let stdout = io::stdout();
-    let use_color = stdout.is_terminal()
+    let use_color = !color.is_empty()
+        && stdout.is_terminal()
         && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
         && !env::var_os("TERM").is_some_and(|term| term == "dumb");
     let mut out = stdout.lock();
@@ -206,5 +210,8 @@ fn write_terminal_output(
     } else {
         write_body(&mut out)
     };
-    result.map_err(|error| Error(error.to_string()))
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|error| Error(error.to_string())),
+    }
 }

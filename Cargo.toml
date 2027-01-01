@@ -1,6 +1,6 @@
 [package]
 name = "santaql"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2024"
 description = "A typed, read-only query language for tables and nested data"
 license = "MIT"
@@ -9,9 +9,10 @@ repository = "https://github.com/pinkfloyda/SantaQL"
 [features]
 default = ["duckdb-backend", "tui"]
 tui = ["dep:crossterm", "dep:edtui", "dep:ratatui", "dep:unicode-segmentation", "dep:unicode-width"]
-duckdb-backend = ["dep:duckdb", "dep:serde", "dep:serde_json"]
+duckdb-backend = ["dep:csv", "dep:duckdb", "dep:serde", "dep:serde_json"]
 
 [dependencies]
+csv = { version = "1.4", optional = true }
 crossterm = { version = "0.29", features = ["osc52"], optional = true }
 edtui = { version = "0.11.11", default-features = false, features = ["mouse-support"], optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"], optional = true }

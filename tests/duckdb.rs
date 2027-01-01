@@ -4510,3 +4510,23 @@ fn whole_numbers_beyond_64_bits_compare_as_decimals() {
     let error = db.run(&long).unwrap_err().to_string();
     assert!(error.contains("out of range"), "{error}");
 }
+
+#[test]
+fn nested_conditions_do_not_run_skipped_branches() {
+    let temp = TempDir::new();
+    let integers = r#"{"id":"Integer","k":"Integer","v":"Integer"}"#;
+    for name in ["L", "R"] {
+        fs::write(temp.0.join(format!("{name}.schema.json")), integers).unwrap();
+    }
+    fs::write(temp.0.join("L.csv"), "id,k,v\n1,1,5\n").unwrap();
+    fs::write(temp.0.join("R.csv"), "id,k,v\n1,1,0\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for filter in [
+        "k == l.k and (l.v > 1 or 1 // v == 1)",
+        "id == 1 and (l.v > 1 or 1 // v == 1)",
+        "not (id == 2 and (l.v < 1 or 1 // v == 1))",
+    ] {
+        let query = format!("L [l] {{ n: length(collect(R | filter {filter})) }}");
+        assert_exact_rows(&db, &query, r#"[{"n":1}]"#);
+    }
+}

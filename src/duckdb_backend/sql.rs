@@ -667,6 +667,26 @@ impl Translator<'_> {
         self.relation(input, scope)
     }
 
+    /// Evaluate conditions in order and skip the rest once the result is known.
+    /// Each appears twice. Unlike a subquery, CASE never runs a skipped branch.
+    fn chain(&mut self, operator: Binary, parts: &[&Expr], scope: &Scope<'_>) -> Result<String> {
+        let (skip, symbol) = if operator == Binary::And {
+            ("FALSE", "AND")
+        } else {
+            ("TRUE", "OR")
+        };
+        let mut sql = String::new();
+        for part in parts.iter().rev() {
+            let value = format!("CAST({} AS BOOLEAN)", self.expr(part, scope)?);
+            sql = if sql.is_empty() {
+                value
+            } else {
+                format!("CASE WHEN {value} IS {skip} THEN {skip} ELSE {value} {symbol} {sql} END")
+            };
+        }
+        Ok(format!("({sql})"))
+    }
+
     fn condition(&mut self, expr: &Expr, scope: &Scope<'_>, inline: bool) -> Result<String> {
         if inline {
             // WHERE and ON already discard false and null.
@@ -1015,6 +1035,13 @@ impl Translator<'_> {
                     Unary::IsNull => format!("(({value}) IS NULL)"),
                     Unary::IsNotNull => format!("(({value}) IS NOT NULL)"),
                 }
+            }
+            Expression::Binary(operator @ (Binary::And | Binary::Or), ..)
+                if scope.nested && !contains_collect(expr) =>
+            {
+                let mut parts = Vec::new();
+                add_operands(*operator, expr, &mut parts);
+                self.chain(*operator, &parts, scope)?
             }
             Expression::Binary(operator, left, right) => {
                 let left_sql = self.expr(left, scope)?;
@@ -1562,6 +1589,17 @@ fn lone_equality(expr: &Expr, outer: &Scope<'_>) -> bool {
             && !contains_collect(left)
             && !contains_collect(right))
         && outer.guards.is_empty()
+}
+
+/// Split a chain of one Boolean operator into its operands, left to right.
+fn add_operands<'a>(operator: Binary, expr: &'a Expr, parts: &mut Vec<&'a Expr>) {
+    match &expr.node {
+        Expression::Binary(found, left, right) if *found == operator => {
+            add_operands(operator, left, parts);
+            add_operands(operator, right, parts);
+        }
+        _ => parts.push(expr),
+    }
 }
 
 fn used_names(plan: &Plan) -> BTreeSet<String> {

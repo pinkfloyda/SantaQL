@@ -235,6 +235,7 @@ pub(super) fn lower(
         catalog,
         stages: Vec::new(),
         named: BTreeMap::new(),
+        scans: BTreeMap::new(),
         next_local: 0,
         used: used_names(plan),
     };
@@ -262,6 +263,8 @@ struct Translator<'a> {
     catalog: &'a Catalog,
     stages: Vec<String>,
     named: BTreeMap<String, String>,
+    /// The SELECT of each materialized scan, by source name.
+    scans: BTreeMap<String, String>,
     next_local: u32,
     /// Field names that can affect the result. Other Parquet columns are not
     /// converted, so a value SantaQL cannot represent there does no harm.
@@ -660,7 +663,15 @@ impl Translator<'_> {
                     }
                 }
                 let relation = self.relation(input, outer)?;
-                format!("SELECT * FROM {relation} LIMIT {count}")
+                match self.file_rows(input, outer)? {
+                    // Several threads fill a stage, so its first rows vary. Read
+                    // the file's first rows again. Counting the stage keeps an
+                    // error in a later row visible.
+                    Some(rows) if !inline => format!(
+                        "SELECT * FROM {rows} LIMIT (SELECT least(count(*), {count}) FROM {relation})"
+                    ),
+                    _ => format!("SELECT * FROM {relation} LIMIT {count}"),
+                }
             }
         };
         if inline {
@@ -676,9 +687,37 @@ impl Translator<'_> {
         // Correlated stages must stay inside their parent's SQL scope. Only
         // scans and document bindings are independent of the enclosing row.
         if outer.refs.is_empty() || matches!(plan.node, Relation::Scan(_)) {
+            if let Relation::Scan(name) = &plan.node {
+                self.scans.insert(name.clone(), select.clone());
+            }
             Ok(outer.guarded_source(self.materialize(select)))
         } else {
             Ok(format!("({select})"))
+        }
+    }
+
+    /// SQL that reads a file, with at most projections applied, in file order.
+    fn file_rows(&mut self, plan: &Plan, outer: &Scope<'_>) -> Result<Option<String>> {
+        if !outer.refs.is_empty() {
+            return Ok(None);
+        }
+        match &plan.node {
+            Relation::Scan(name) => match self.scans.get(name) {
+                Some(select) => Ok(Some(format!("({select})"))),
+                None => self.relation(plan, outer).map(Some),
+            },
+            Relation::Named { input, .. } => self.file_rows(input, &Scope::default()),
+            Relation::Project { input, row, fields }
+                if !fields.iter().any(|field| contains_collect(&field.expr)) =>
+            {
+                let Some(rows) = self.file_rows(input, outer)? else {
+                    return Ok(None);
+                };
+                let (q, scope) = row_scope(outer, *row, &input.schema);
+                let fields = self.fields(fields, &scope, " AS ")?;
+                Ok(Some(format!("(SELECT {fields} FROM {rows} AS {q})")))
+            }
+            _ => Ok(None),
         }
     }
 

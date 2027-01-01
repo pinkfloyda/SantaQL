@@ -274,7 +274,7 @@ Confirmed { id, nights } | order by id</code></pre><p>Output</p><pre><code>[
 <tr><td><code>| stats { stays: count() }</code></td><td>Summarize the entire input Bag in one row.</td></tr>
 <tr><td><code>| distinct</code></td><td>Deduplicate whole records. Project the desired fields first to get distinct combinations of those fields.</td></tr>
 <tr><td><code>| order by nights desc, id asc</code></td><td>Order by expressions. Ascending is the default. Nulls sort last. The backend uses emitted fields to break ties.</td></tr>
-<tr><td><code>| limit 1</code></td><td>Return at most the given nonnegative integer count. Place it directly after <code>order by</code> to select top rows by those keys.</td></tr>
+<tr><td><code>| limit 1</code></td><td>Return at most the given nonnegative integer count. Place it directly after <code>order by</code> to select top rows by those keys. Directly after a file name, or after a projection of one, it returns the first rows of the file.</td></tr>
 </tbody></table></div>
 <div class="example"><h3>Make room Lists into rows</h3><p>Input · H1 has a queen room at 120 and a suite at 200. H2 has an empty room List.</p><pre><code data-query>Hotel
 | expand rooms as r

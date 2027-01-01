@@ -4712,3 +4712,35 @@ fn csv_comment_characters_below_the_header_are_data() {
     let error = db.run("T").unwrap_err().to_string();
     assert!(error.contains("comment lines"), "{error}");
 }
+
+#[test]
+fn limit_returns_the_first_rows_of_a_file() {
+    use std::fmt::Write as _;
+
+    let temp = TempDir::new();
+    let mut csv = String::from("id,v\n");
+    let mut json = String::new();
+    for id in 0..300_000 {
+        let v = if id == 299_999 { 0 } else { 1 };
+        writeln!(&mut csv, "{id},{v}").unwrap();
+        writeln!(&mut json, r#"{{"id":{id},"x":0.5}}"#).unwrap();
+    }
+    fs::write(temp.0.join("C.csv"), csv).unwrap();
+    fs::write(temp.0.join("J.jsonl"), json).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let first: Vec<_> = (0..1000).map(|id| json!({ "id": id })).collect();
+    for query in [
+        "C { id } | limit 1000",
+        "J { id } | limit 1000",
+        "C | limit 1000 { id }",
+        "C as D D { id } | limit 1000",
+    ] {
+        for _ in 0..3 {
+            assert!(db.run(query).unwrap() == first, "{query}");
+        }
+    }
+    assert_eq!(db.run("C | limit 0").unwrap().len(), 0);
+    // An error in a row past the limit is still reported.
+    let error = db.run("C { id, r: 1 / v } | limit 1").unwrap_err();
+    assert!(error.to_string().contains("division by zero"), "{error}");
+}

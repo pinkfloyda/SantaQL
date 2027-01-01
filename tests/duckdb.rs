@@ -4512,6 +4512,117 @@ fn whole_numbers_beyond_64_bits_compare_as_decimals() {
 }
 
 #[test]
+fn joins_hash_an_equality_beside_computed_conditions() {
+    let temp = TempDir::new();
+    // Comparing every pair would take about 400 million evaluations.
+    let mut children = String::from("id,hid,amt,kind\n");
+    for id in 0..40_000 {
+        let hid = if id % 10 == 0 {
+            String::new()
+        } else {
+            (id % 10_007).to_string()
+        };
+        children.push_str(&format!(
+            "{id},{hid},{},{}\n",
+            id % 9,
+            "k".repeat(id % 3 + 1)
+        ));
+    }
+    let parents: String = (0..10_000).map(|id| format!("{id}\n")).collect();
+    fs::write(temp.0.join("B.csv"), children).unwrap();
+    fs::write(temp.0.join("H.csv"), format!("id\n{parents}")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    let count = |keep: &dyn Fn(usize) -> bool| {
+        (0..40_000)
+            .filter(|id| id % 10 != 0 && id % 10_007 < 10_000 && keep(*id))
+            .count()
+    };
+    for (condition, matches) in [
+        ("length(kind) == 2", count(&|id| id % 3 == 1)),
+        ("not (amt > 5)", count(&|id| id % 9 <= 5)),
+        ("amt + 1 > 5", count(&|id| id % 9 + 1 > 5)),
+    ] {
+        for on in [
+            format!("hid == h.id and {condition}"),
+            format!("{condition} and hid == h.id"),
+        ] {
+            for (query, expected) in [
+                (
+                    format!("B | join H [h] on {on} | stats {{ n: count() }}"),
+                    json!([{ "n": matches }]),
+                ),
+                (
+                    format!("B | left join H [h] on {on} | stats {{ n: count(), m: count(h.id) }}"),
+                    json!([{ "n": 40_000, "m": matches }]),
+                ),
+                (
+                    format!(
+                        "H [h] {{ n: length(collect(B | filter {on})) }} | stats {{ n: sum(n) }}"
+                    ),
+                    json!([{ "n": matches }]),
+                ),
+            ] {
+                let plan = db.plan(&query).unwrap();
+                assert_eq!(json!(db.execute(&plan).unwrap()), expected, "{query}");
+                let physical: String = connection
+                    .query_row(&format!("EXPLAIN {}", db.sql(&plan).unwrap()), [], |row| {
+                        row.get(1)
+                    })
+                    .unwrap();
+                assert!(physical.contains("HASH_JOIN"), "{query}: {physical}");
+                // Null keys are checked against one row when a condition can fail.
+                let loops = physical.contains("BLOCKWISE_NL_JOIN");
+                let total = !condition.contains("amt + 1");
+                assert!(!(total && loops), "{query}: {physical}");
+            }
+        }
+    }
+}
+
+#[test]
+fn keyed_conditions_keep_errors_from_null_keys_and_skip_false_ones() {
+    let temp = TempDir::new();
+    let integers = r#"{"id":"Integer","k":"Integer","v":"Integer"}"#;
+    for name in ["L", "R", "None"] {
+        fs::write(temp.0.join(format!("{name}.schema.json")), integers).unwrap();
+    }
+    fs::write(temp.0.join("None.csv"), "id,k,v\n").unwrap();
+    let on = "k == r.k and 1 // r.v == 1";
+    let first = "1 // r.v == 1 and k == r.k";
+    let nested = "k == l.k and 1 // v == 1";
+    let run = |left: &str, right: &str| {
+        fs::write(temp.0.join("L.csv"), format!("id,k,v\n{left}")).unwrap();
+        fs::write(temp.0.join("R.csv"), format!("id,k,v\n{right}")).unwrap();
+        let db = Database::open_folder(&temp.0).unwrap();
+        [
+            format!("L | join R [r] on {on} {{ id }}"),
+            format!("L | left join R [r] on {on} {{ id }}"),
+            format!("L [l] {{ x: collect(R | filter {nested}) }}"),
+            format!("L | join R [r] on {first} {{ id }}"),
+            format!("None | join R [r] on {on} {{ id }}"),
+            format!("None | join R [r] on {first} {{ id }}"),
+            format!("None [l] {{ x: collect(R | filter {nested}) }}"),
+        ]
+        .map(|query| match db.run(&query) {
+            Ok(_) => false,
+            Err(error) => {
+                assert!(error.to_string().contains("division by zero"), "{error}");
+                true
+            }
+        })
+    };
+    // A false key skips the division, and a condition placed first does not.
+    let skipped = [false, false, false, true, false, false, false];
+    assert_eq!(run("1,1,1\n", "1,2,0\n2,1,1\n"), skipped);
+    // A null key on either side is not false, so the division still runs.
+    let evaluated = [true, true, true, true, false, false, false];
+    assert_eq!(run("1,,1\n2,1,1\n", "1,2,0\n"), evaluated);
+    assert_eq!(run("1,1,1\n", "1,,0\n2,1,1\n"), evaluated);
+    assert_eq!(run("1,1,1\n", "1,1,0\n"), evaluated);
+}
+
+#[test]
 fn nested_conditions_do_not_run_skipped_branches() {
     let temp = TempDir::new();
     let integers = r#"{"id":"Integer","k":"Integer","v":"Integer"}"#;

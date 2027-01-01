@@ -171,6 +171,9 @@ struct Scope<'a> {
     guards: Vec<String>,
     top_n: Option<(Binding, String)>,
     collect_filter: Option<(Binding, String)>,
+    /// The row and relation of a top-level projection, whose every row is
+    /// evaluated. The relation can be read again.
+    parent: Option<(Binding, String)>,
 }
 
 impl Scope<'_> {
@@ -446,6 +449,13 @@ impl Translator<'_> {
                     relation = self.materialize(format!("SELECT * FROM {relation} AS source_row"));
                 }
                 let (q, scope) = row_scope(outer, *row, &input.schema);
+                if !inline
+                    && !correlated_key
+                    && let Some(select) =
+                        self.keyed_filter(input, &relation, *row, predicate, outer, &scope)?
+                {
+                    return Ok(format!("({select})"));
+                }
                 // Expose total correlated scan predicates to DuckDB's join
                 // optimizer. Fallible scans still have a materialized input.
                 let direct = inline
@@ -472,6 +482,9 @@ impl Translator<'_> {
                     // those selected rows when pruning an ordered collect.
                     scope.top_n = Some((*row, relation.clone()));
                 }
+                if outer.refs.is_empty() && self.repeatable(input, outer) {
+                    scope.parent = Some((*row, relation.clone()));
+                }
                 let fields = self.fields(fields, &scope, " AS ")?;
                 format!("SELECT {fields} FROM {relation} AS {q}")
             }
@@ -484,8 +497,8 @@ impl Translator<'_> {
                 kind,
                 on,
             } => {
-                let left_relation = self.relation(left, outer)?;
-                let right_relation = self.relation(right, outer)?;
+                let mut left_relation = self.relation(left, outer)?;
+                let mut right_relation = self.relation(right, outer)?;
                 let right_record = row_struct("source_row", &right.schema);
                 let (q, mut scope) = row_scope(outer, *left_row, &left.schema);
                 let r = format!("santa_row_{}", right_row.0);
@@ -503,6 +516,65 @@ impl Translator<'_> {
                     || total_condition(on, &|value| {
                         total_operand(value, &|path| local_path(path, &rows))
                     });
+                let keyed = (outer.refs.is_empty() && outer.guards.is_empty())
+                    .then(|| KeyedCondition::new(on, rows[0], rows[1]))
+                    .flatten()
+                    .filter(|keyed| {
+                        !direct
+                            || *kind == JoinKind::Left
+                                && keyed.splits_left_join(*left_row, *right_row)
+                    });
+                if let Some(keyed) = keyed {
+                    if !self.repeatable(left, outer) {
+                        left_relation = self
+                            .materialize(format!("SELECT * FROM {left_relation} AS source_row"));
+                    }
+                    if !self.repeatable(right, outer) {
+                        right_relation = self
+                            .materialize(format!("SELECT * FROM {right_relation} AS source_row"));
+                    }
+                    let number = unused_name(&left.schema);
+                    if *kind == JoinKind::Left {
+                        left_relation = self.materialize(format!(
+                            "SELECT *, row_number() OVER () AS {number} FROM {left_relation} AS source_row"
+                        ));
+                    }
+                    let sides = [
+                        (left_relation.clone(), q.clone()),
+                        (
+                            format!(
+                                "(SELECT {right_record} AS santa_row FROM {right_relation} AS source_row)"
+                            ),
+                            r.clone(),
+                        ),
+                    ];
+                    let columns = if *kind == JoinKind::Left {
+                        format!("{q}.{number}, {r}.santa_row")
+                    } else {
+                        format!("{q}.*, {r}.santa_row AS {}", ident(right_name))
+                    };
+                    let condition = self.keyed_match(&keyed, &scope)?;
+                    let mut matches = vec![format!(
+                        "SELECT {columns} FROM {} AS {q} JOIN {} AS {r} ON {condition}",
+                        sides[0].0, sides[1].0
+                    )];
+                    matches.extend(self.keyed_checks(&keyed, &sides, &columns, &scope)?);
+                    let matches = matches.join(" UNION ALL ");
+                    let select = if *kind == JoinKind::Left {
+                        // DuckDB compares every pair in a left join whose
+                        // condition tests the left row alone. Join inside first.
+                        let matches = self.materialize(matches);
+                        format!(
+                            "SELECT {q}.* EXCLUDE ({number}), {r}.santa_row AS {} \
+                             FROM {left_relation} AS {q} LEFT JOIN {matches} AS {r} \
+                             ON {q}.{number} = {r}.{number}",
+                            ident(right_name)
+                        )
+                    } else {
+                        matches
+                    };
+                    return Ok(self.materialize(select));
+                }
                 let on = self.condition(on, &scope, direct)?;
                 let join = if *kind == JoinKind::Left {
                     "LEFT JOIN"
@@ -667,6 +739,88 @@ impl Translator<'_> {
         self.relation(input, scope)
     }
 
+    /// Whether the SQL of a relation yields the same rows each time it is read.
+    fn repeatable(&self, plan: &Plan, outer: &Scope<'_>) -> bool {
+        fn limited(plan: &Plan) -> bool {
+            match &plan.node {
+                Relation::Limit { .. } => true,
+                Relation::Filter { input, .. } | Relation::Project { input, .. } => limited(input),
+                Relation::Join { left, right, .. } => limited(left) || limited(right),
+                _ => false,
+            }
+        }
+        !self.inline_stage(plan, outer) || !limited(plan)
+    }
+
+    /// Filter a nested query by an equality with its parent row and by other
+    /// conditions, without comparing every parent with every child.
+    fn keyed_filter(
+        &mut self,
+        input: &Plan,
+        relation: &str,
+        row: Binding,
+        predicate: &Expr,
+        outer: &Scope<'_>,
+        scope: &Scope<'_>,
+    ) -> Result<Option<String>> {
+        let Some((parent, parents)) = &outer.parent else {
+            return Ok(None);
+        };
+        let Some(Reference::Row(alias, schema)) = outer.refs.get(parent) else {
+            return Ok(None);
+        };
+        // Only the outermost nested query runs once for every parent row.
+        if outer.refs.len() != 1
+            || !outer.guards.is_empty()
+            || outer.collect_filter.is_some()
+            || !matches!(input.node, Relation::Scan(_) | Relation::Named { .. })
+        {
+            return Ok(None);
+        }
+        let Some(keyed) = KeyedCondition::new(predicate, (row, &input.schema), (*parent, *schema))
+        else {
+            return Ok(None);
+        };
+        let q = format!("santa_row_{}", row.0);
+        let condition = self.keyed_match(&keyed, scope)?;
+        let mut select = format!("SELECT {q}.* FROM {relation} AS {q} WHERE {condition}");
+        let sides = [
+            (relation.to_owned(), q.clone()),
+            (parents.clone(), alias.clone()),
+        ];
+        let mut flat = scope.clone();
+        flat.nested = false;
+        let checks = self.keyed_checks(&keyed, &sides, &format!("{q}.*"), &flat)?;
+        if !checks.is_empty() {
+            let checks = self.materialize(checks.join(" UNION ALL "));
+            select.push_str(&format!(" UNION ALL SELECT * FROM {checks}"));
+        }
+        Ok(Some(select))
+    }
+
+    fn keyed_match(&mut self, keyed: &KeyedCondition<'_>, scope: &Scope<'_>) -> Result<String> {
+        let mut parts = keyed
+            .keys
+            .iter()
+            .map(|key| self.expr(key.condition, scope))
+            .collect::<Result<Vec<_>>>()?;
+        if keyed.fallible() {
+            let all = self.chain(Binary::And, &keyed.parts, scope)?;
+            parts.push(format!("({all}) IS TRUE"));
+        } else {
+            for part in &keyed.parts {
+                if !keyed
+                    .keys
+                    .iter()
+                    .any(|key| std::ptr::eq(key.condition, *part))
+                {
+                    parts.push(self.scan_condition(part, scope)?);
+                }
+            }
+        }
+        Ok(parts.join(" AND "))
+    }
+
     /// Evaluate conditions in order and skip the rest once the result is known.
     /// Each appears twice. Unlike a subquery, CASE never runs a skipped branch.
     fn chain(&mut self, operator: Binary, parts: &[&Expr], scope: &Scope<'_>) -> Result<String> {
@@ -685,6 +839,69 @@ impl Translator<'_> {
             };
         }
         Ok(format!("({sql})"))
+    }
+
+    /// A key that is null or comes after a condition that can fail leaves pairs
+    /// outside the matches, yet evaluating them can still raise an error. These
+    /// queries evaluate them and return no rows.
+    fn keyed_checks(
+        &mut self,
+        keyed: &KeyedCondition<'_>,
+        sides: &[(String, String); 2],
+        columns: &str,
+        scope: &Scope<'_>,
+    ) -> Result<Vec<String>> {
+        let source = |side: usize, filter: &str| {
+            let (relation, alias) = &sides[side];
+            let limit = if keyed.limited == Some(side) {
+                " LIMIT 1"
+            } else {
+                ""
+            };
+            format!("(SELECT * FROM {relation} AS {alias}{filter}{limit}) AS {alias}")
+        };
+        let mut checks = Vec::new();
+        if keyed.rest_fallible {
+            let all = self.chain(Binary::And, &keyed.parts, scope)?;
+            for side in 0..2 {
+                let nulls = keyed
+                    .keys
+                    .iter()
+                    .map(|key| {
+                        Ok(format!(
+                            "({}) IS NULL",
+                            self.expr(key.operands[side], scope)?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .join(" OR ");
+                let mut filters = [String::new(), String::new()];
+                filters[side] = format!(" WHERE {nulls}");
+                checks.push(format!(
+                    "SELECT {columns} FROM {} JOIN {} ON ({all}) IS TRUE",
+                    source(0, &filters[0]),
+                    source(1, &filters[1])
+                ));
+            }
+        }
+        if let Some(side) = keyed.leading {
+            let leading = self.chain(Binary::And, &keyed.parts[..keyed.first_key], scope)?;
+            let other = self.expr(keyed.keys[0].operands[1 - side], scope)?;
+            let first = |index: usize| {
+                let (relation, alias) = &sides[index];
+                let limit = if index == side { "" } else { " LIMIT 1" };
+                format!("(SELECT * FROM {relation} AS {alias}{limit}) AS {alias}")
+            };
+            // No truth value is this long. Reading the other row keeps DuckDB
+            // from testing the condition when that relation is empty.
+            checks.push(format!(
+                "SELECT {columns} FROM {} JOIN {} \
+                 ON len(concat(CAST({leading} AS VARCHAR), left(CAST({other} AS VARCHAR), 0))) > 9",
+                first(0),
+                first(1)
+            ));
+        }
+        Ok(checks)
     }
 
     fn condition(&mut self, expr: &Expr, scope: &Scope<'_>, inline: bool) -> Result<String> {
@@ -709,6 +926,8 @@ impl Translator<'_> {
             let left = self.scan_condition(left, scope)?;
             let right = self.scan_condition(right, scope)?;
             Ok(format!("(({left}) {operator} ({right}))"))
+        } else if let Expression::Unary(Unary::Not, value) = &expr.node {
+            Ok(format!("(NOT ({}))", self.scan_condition(value, scope)?))
         } else {
             self.expr(expr, scope)
         }
@@ -1591,6 +1810,118 @@ fn lone_equality(expr: &Expr, outer: &Scope<'_>) -> bool {
         && outer.guards.is_empty()
 }
 
+/// A conjunction that includes an equality between two rows. DuckDB can hash the
+/// equality, and the other conditions then run on the matching pairs.
+struct KeyedCondition<'a> {
+    parts: Vec<&'a Expr>,
+    keys: Vec<Key<'a>>,
+    first_key: usize,
+    /// A condition after the first key can raise an error.
+    rest_fallible: bool,
+    /// The one row used by conditions before the key, if they can raise an error.
+    leading: Option<usize>,
+    /// The side where one row stands for all rows when looking for errors.
+    limited: Option<usize>,
+}
+
+struct Key<'a> {
+    condition: &'a Expr,
+    operands: [&'a Expr; 2],
+}
+
+impl<'a> KeyedCondition<'a> {
+    fn new(on: &'a Expr, left: (Binding, &[Field]), right: (Binding, &[Field])) -> Option<Self> {
+        if contains_collect(on) {
+            return None;
+        }
+        let rows = [left, right];
+        let total = |expr: &Expr| {
+            total_condition(expr, &|value| {
+                total_operand(value, &|path| local_path(path, &rows))
+            })
+        };
+        let bindings = [left.0, right.0];
+        let mut parts = Vec::new();
+        add_operands(Binary::And, on, &mut parts);
+        let key = |part: &'a Expr| {
+            let Expression::Binary(Binary::Eq, l, r) = &part.node else {
+                return None;
+            };
+            let uses = |expr: &Expr| bindings.map(|row| refers_to(expr, row));
+            let operands = match (uses(l), uses(r)) {
+                ([true, false], [false, true]) => [l.as_ref(), r.as_ref()],
+                ([false, true], [true, false]) => [r.as_ref(), l.as_ref()],
+                _ => return None,
+            };
+            total(part).then_some(Key {
+                condition: part,
+                operands,
+            })
+        };
+        let first_key = parts.iter().position(|part| key(part).is_some())?;
+        let (before, after) = parts.split_at(first_key);
+        // A key after a condition that can fail must not hide that failure.
+        let keys: Vec<_> = after
+            .iter()
+            .take_while(|part| total(part))
+            .filter_map(|part| key(part))
+            .collect();
+        let used = |parts: &[&Expr], side: usize| {
+            parts.iter().any(|part| {
+                !keys.iter().any(|key| std::ptr::eq(key.condition, *part))
+                    && refers_to(part, bindings[side])
+            })
+        };
+        let leading = if before.iter().all(|part| total(part)) {
+            None
+        } else if !used(before, 1) {
+            Some(0)
+        } else if !used(before, 0) {
+            Some(1)
+        } else {
+            return None;
+        };
+        let limited = if keys.len() > 1 {
+            None
+        } else if !used(&parts, 1) {
+            Some(1)
+        } else if !used(&parts, 0) {
+            Some(0)
+        } else {
+            None
+        };
+        Some(Self {
+            first_key,
+            rest_fallible: !after.iter().all(|part| total(part)),
+            leading,
+            limited,
+            keys,
+            parts,
+        })
+    }
+
+    fn fallible(&self) -> bool {
+        self.rest_fallible || self.leading.is_some()
+    }
+
+    /// DuckDB hashes a left join whose other conditions compare the two rows or
+    /// test only the right one.
+    fn splits_left_join(&self, left: Binding, right: Binding) -> bool {
+        self.parts.iter().any(|part| {
+            let compares = match &part.node {
+                Expression::Binary(operator, l, r) => {
+                    !matches!(operator, Binary::And | Binary::Or)
+                        && refers_to(l, right) != refers_to(r, right)
+                        && !matches!(l.node, Expression::Literal(_))
+                        && !matches!(r.node, Expression::Literal(_))
+                }
+                _ => false,
+            };
+            !compares && (refers_to(part, left) || !refers_to(part, right))
+        })
+    }
+}
+
 /// Split a chain of one Boolean operator into its operands, left to right.
 fn add_operands<'a>(operator: Binary, expr: &'a Expr, parts: &mut Vec<&'a Expr>) {
     match &expr.node {
@@ -1600,6 +1931,36 @@ fn add_operands<'a>(operator: Binary, expr: &'a Expr, parts: &mut Vec<&'a Expr>)
         }
         _ => parts.push(expr),
     }
+}
+
+fn refers_to(expr: &Expr, row: Binding) -> bool {
+    use Expression::*;
+    match &expr.node {
+        Ref(binding) => *binding == row,
+        Literal(_) => false,
+        // Assume the most about a nested query.
+        Collect(_) => true,
+        Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Year(e) | Convert(e) => {
+            refers_to(e, row)
+        }
+        Binary(_, l, r) => refers_to(l, row) || refers_to(r, row),
+        Object(fields) => fields.iter().any(|field| refers_to(&field.expr, row)),
+        List(items) => items.iter().any(|item| refers_to(item, row)),
+        Map { input, body, .. } | Construct { input, body, .. } => {
+            refers_to(input, row) || refers_to(body, row)
+        }
+    }
+}
+
+fn unused_name(fields: &[Field]) -> String {
+    let mut name = String::from("santa_number");
+    while fields
+        .iter()
+        .any(|field| field.name.eq_ignore_ascii_case(&name))
+    {
+        name.push('_');
+    }
+    name
 }
 
 fn used_names(plan: &Plan) -> BTreeSet<String> {
@@ -1743,6 +2104,20 @@ fn total_operand(value: &Expr, field: &dyn Fn(&Expr) -> bool) -> bool {
             value.ty.kind == Kind::Decimal && !text.contains(['e', 'E']) && decimal_text_fits(text)
         }
         Expression::Literal(literal) => literal.ty().kind == value.ty.kind,
+        _ => total_value(value, field),
+    }
+}
+
+/// Accept functions that return a value or null for every input.
+fn total_value(value: &Expr, field: &dyn Fn(&Expr) -> bool) -> bool {
+    match &value.node {
+        Expression::Literal(Literal::String(_)) => true,
+        Expression::Length(input) | Expression::Year(input) | Expression::Index(input, _) => {
+            total_value(input, field)
+        }
+        Expression::Binary(Binary::Add, left, right) => [left, right]
+            .iter()
+            .all(|operand| operand.ty.kind == Kind::String && total_value(operand, field)),
         _ => field(value),
     }
 }
@@ -1768,6 +2143,9 @@ fn total_condition(expr: &Expr, operand: &dyn Fn(&Expr) -> bool) -> bool {
                 && operand(right)
         }
         Expression::Unary(Unary::IsNull | Unary::IsNotNull, value) => operand(value),
+        Expression::Unary(Unary::Not, value) => {
+            value.ty.kind == Kind::Boolean && total_condition(value, operand)
+        }
         _ => expr.ty.kind == Kind::Boolean && operand(expr),
     }
 }

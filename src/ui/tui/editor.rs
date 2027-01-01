@@ -311,6 +311,20 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_a_complete_value_starts_a_new_line() {
+        let integer = Type::new(Kind::Integer, false);
+        let fields = vec![Field::new("b", integer.clone()), Field::new("id", integer)];
+        let catalog = Catalog::from([("J".into(), fields)]);
+        let mut editor = Editor::new();
+        editor.open(&catalog);
+        for ch in "J | order by id ".chars() {
+            press(&mut editor, &catalog, KeyCode::Char(ch));
+        }
+        press(&mut editor, &catalog, KeyCode::Enter);
+        assert_eq!(editor.text(), "J | order by id \n");
+    }
+
+    #[test]
     fn vim_keys_keep_a_local_yank_and_preserve_multiline_text() {
         let catalog = Catalog::new();
         let mut editor = Editor::new();

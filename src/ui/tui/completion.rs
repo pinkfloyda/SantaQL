@@ -49,6 +49,10 @@ impl Completion {
         let start = in_query.unwrap_or(0);
         let current = &tokens[start..];
         let in_projection = frames.last().is_some_and(|&open| tokens[open].is('{'));
+        // This includes the brackets and calls nested in a projection.
+        let within_projection = frames
+            .iter()
+            .any(|&open| open >= start && tokens[open].is('{'));
 
         let mut items = if last.is_some_and(|token| token.is('|')) {
             STAGES
@@ -82,7 +86,7 @@ impl Completion {
                 })
                 .map(|field| suggestion(display_name(&field.name), format!("{:#}", field.ty)))
                 .collect()
-        } else if in_projection || is_field_stage(current) {
+        } else if (within_projection || is_field_stage(current)) && expects_operand(current) {
             let scope = scope(draft, &tokens, &frames, start, catalog);
             if scope.stats && last.is_some_and(|token| token.is(':')) {
                 statistics(&scope.fields, &scope.aliases)
@@ -251,6 +255,29 @@ fn is_field_stage(tokens: &[Token]) -> bool {
                 .any(|word| token.keyword(word))
         }) && !stage.iter().any(|token| token.is('}'))
     })
+}
+
+/// Whether a field or value can come next. After a complete value only an
+/// operator, a separator, or another stage can follow.
+fn expects_operand(tokens: &[Token]) -> bool {
+    let Some((last, before)) = tokens.split_last() else {
+        return false;
+    };
+    match &last.kind {
+        TokenKind::Symbol('}' | ')' | ']') => false,
+        // An opening bracket after a value starts an index or an alias.
+        TokenKind::Symbol('[') => expects_operand(before),
+        TokenKind::Symbol(_) => true,
+        TokenKind::Word(word, false) => match word.as_str() {
+            "and" | "or" | "not" => true,
+            "filter" | "expand" => before.last().is_some_and(|token| token.is('|')),
+            "by" => before
+                .last()
+                .is_some_and(|token| token.keyword("order") || token.keyword("group")),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn after_relation_binding(tokens: &[Token], draft: &str, catalog: &Catalog) -> bool {
@@ -630,6 +657,37 @@ mod tests {
             ["id", "name", "address", "rooms"]
         );
         assert!(options("Hotel { archive: collect(Hotel {").contains(&"rooms".into()));
+    }
+
+    #[test]
+    fn a_complete_value_closes_the_field_list() {
+        for draft in [
+            "Hotel | order by id ",
+            "Hotel | order by id d",
+            "Hotel | filter name ",
+            "Hotel | filter `name` ",
+            "Hotel | filter length(name) ",
+            "Hotel | order ",
+            "Hotel | expand rooms as ",
+            "Hotel { name ",
+            "Hotel { name: id ",
+            "Hotel { rooms [",
+        ] {
+            assert!(options(draft).is_empty(), "{draft}");
+        }
+        for draft in [
+            "Hotel | order by ",
+            "Hotel | order by id, ",
+            "Hotel | filter ",
+            "Hotel | filter not ",
+            "Hotel | filter name == ",
+            "Hotel | filter name == 'a' and ",
+            "Hotel | expand ",
+            "Hotel { name, ",
+            "Hotel { x: [",
+        ] {
+            assert!(options(draft).contains(&"id".into()), "{draft}");
+        }
     }
 
     #[test]

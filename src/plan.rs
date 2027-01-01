@@ -255,6 +255,7 @@ pub enum Expression {
     },
     Flatten(Box<Expr>),
     Length(Box<Expr>),
+    Year(Box<Expr>),
     Convert(Box<Expr>),
 }
 
@@ -570,11 +571,11 @@ impl Expr {
                 body.explain(f, depth)?;
                 write!(f, ")")?;
             }
-            Expression::Flatten(input) | Expression::Length(input) => {
-                let function = if matches!(self.node, Expression::Flatten(_)) {
-                    "flatten"
-                } else {
-                    "length"
+            Expression::Flatten(input) | Expression::Length(input) | Expression::Year(input) => {
+                let function = match self.node {
+                    Expression::Flatten(_) => "flatten",
+                    Expression::Length(_) => "length",
+                    _ => "year",
                 };
                 write!(f, "{function}(")?;
                 input.explain(f, depth)?;

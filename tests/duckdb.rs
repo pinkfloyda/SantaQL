@@ -3415,6 +3415,49 @@ fn json_integers_beyond_64_bits_infer_as_decimal_like_csv() {
 }
 
 #[test]
+fn year_reads_dates_and_timestamps() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("T.csv"),
+        "id,day,at,ns\n1,2024-02-29,1969-12-31T23:59:59,2026-12-31T23:59:59.999999999\n2,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("T.schema.json"),
+        r#"{"day":"Date","at":"Timestamp","ns":"Timestamp(ns)"}"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "T { id, a: year(day), b: year(at), c: year(ns) } | order by id",
+        r#"[{"id":1,"a":2024,"b":1969,"c":2026},{"id":2,"a":null,"b":null,"c":null}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "T | filter year(day) == 2024 | group by year(day) y { n: count() }",
+        r#"[{"y":2024,"n":1}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "T | limit 1 { y: year(date('2027-01-01')) }",
+        r#"[{"y":2027}]"#,
+    );
+    for (query, expected) in [
+        ("T { y: year(id) }", "Date or Timestamp"),
+        ("T { y: year('2024-01-01') }", "date(...)"),
+        (
+            "T { y: year(timestamp_tz('2024-01-01T00:00:00+00:00')) }",
+            "time zone",
+        ),
+        ("T { y: year() }", "one argument"),
+    ] {
+        let error = db.run(query).unwrap_err().to_string();
+        assert!(error.contains(expected), "{query}: {error}");
+    }
+}
+
+#[test]
 fn csv_rejects_title_lines_above_a_delimited_header() {
     let temp = TempDir::new();
     let path = temp.0.join("T.csv");

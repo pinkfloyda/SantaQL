@@ -463,7 +463,7 @@ impl Binder<'_> {
             "timestamp_tz" => Some(Kind::TimestampTz),
             _ => None,
         };
-        if conversion.is_none() && !matches!(name, "flatten" | "length") {
+        if conversion.is_none() && !matches!(name, "flatten" | "length" | "year") {
             return error(format!("unknown value function {name:?}"));
         }
         let [arg] =
@@ -498,6 +498,21 @@ impl Binder<'_> {
             ("length", Kind::List(_) | Kind::String) => Ok(Expr::new(
                 Type::new(Kind::Integer, arg.ty.nullable),
                 Expression::Length(Box::new(arg)),
+            )),
+            // An infinite date has no year, so the result is always nullable.
+            ("year", Kind::Date | Kind::Timestamp(_) | Kind::Null) => Ok(Expr::new(
+                Type::new(Kind::Integer, true),
+                Expression::Year(Box::new(arg)),
+            )),
+            ("year", Kind::TimestampTz) => {
+                error("year does not accept TimestampTZ because the year depends on the time zone")
+            }
+            ("year", Kind::String) => error(
+                "year requires a Date or Timestamp, found String; convert it with date(...) or timestamp(...)",
+            ),
+            ("year", _) => error(format!(
+                "year requires a Date or Timestamp, found {}",
+                arg.ty
             )),
             _ => error(format!("{name} does not accept {}", arg.ty)),
         }

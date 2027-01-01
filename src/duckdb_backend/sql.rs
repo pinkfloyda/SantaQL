@@ -190,7 +190,7 @@ fn contains_collect(expr: &Expr) -> bool {
     match &expr.node {
         Collect(_) => true,
         Ref(_) | Literal(_) => false,
-        Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Convert(e) => {
+        Field(e, _) | Index(e, _) | Unary(_, e) | Flatten(e) | Length(e) | Year(e) | Convert(e) => {
             contains_collect(e)
         }
         Binary(_, l, r) => contains_collect(l) || contains_collect(r),
@@ -1100,6 +1100,9 @@ impl Translator<'_> {
                 )
             }
             Expression::Length(input) => format!("len({})", self.expr(input, scope)?),
+            Expression::Year(input) => {
+                format!("year(CAST({} AS DATE))", self.expr(input, scope)?)
+            }
             Expression::Convert(input) => {
                 let value = self.expr(input, scope)?;
                 match (&expr.ty.kind, &input.ty.kind) {

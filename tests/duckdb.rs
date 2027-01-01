@@ -3561,9 +3561,11 @@ fn bad_csv_registration_keeps_siblings_queryable_and_retains_the_failure() {
             let bad = cli(&["-q", query]);
             assert!(!bad.status.success() && bad.stdout.is_empty());
             let stderr = String::from_utf8_lossy(&bad.stderr);
-            let (warning, error) = stderr.split_once("\nsantaql: ").unwrap();
             assert!(
-                warning.ends_with(error.trim_end()) && error.contains("Bad.csv"),
+                stderr.starts_with("santaql: ")
+                    && stderr.lines().count() == 1
+                    && stderr.contains("Bad.csv")
+                    && !stderr.contains("warning"),
                 "{stderr}"
             );
         }

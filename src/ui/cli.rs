@@ -111,7 +111,8 @@ pub(super) fn run() -> Result<()> {
                 ));
             }
         };
-        let database = open_data(folder, sample)?;
+        let (database, warnings) = Database::open_folder_skipping_unsupported(folder, sample)?;
+        write_warnings(&warnings, None);
         return write_terminal_output(BLUE, |out| write_catalog(out, database.catalog()));
     }
     let input = match (input, paths.as_slice()) {
@@ -144,8 +145,11 @@ pub(super) fn run() -> Result<()> {
         Input::File(path) => fs::read_to_string(&path)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?,
     };
-    let database = open_data(data.unwrap_or_else(|| PathBuf::from(".")), sample)?;
-    let plan = database.plan(&query)?;
+    let folder = data.unwrap_or_else(|| PathBuf::from("."));
+    let (database, warnings) = Database::open_folder_skipping_unsupported(folder, sample)?;
+    let plan = database.plan(&query);
+    write_warnings(&warnings, plan.as_ref().err());
+    let plan = plan?;
     match output {
         Output::Rows => {
             if !matches!(plan.node, Relation::Order { .. }) && has_intermediate_order(&plan) {
@@ -183,12 +187,13 @@ fn has_intermediate_order(plan: &Plan) -> bool {
     }
 }
 
-fn open_data(folder: PathBuf, sample: Option<usize>) -> Result<Database> {
-    let (database, warnings) = Database::open_folder_skipping_unsupported(folder, sample)?;
+/// Report skipped files, except one that is about to be reported as the error.
+fn write_warnings(warnings: &[Error], failure: Option<&Error>) {
     for warning in warnings {
-        eprintln!("santaql: warning: skipped {warning}");
+        if failure.is_none_or(|failure| failure.0 != warning.0) {
+            eprintln!("santaql: warning: skipped {warning}");
+        }
     }
-    Ok(database)
 }
 
 fn write_terminal_output(

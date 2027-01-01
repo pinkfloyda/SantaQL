@@ -894,6 +894,22 @@ fn arrow_type(ty: &DataType) -> Result<Type> {
     Ok(Type::new(kind, true))
 }
 
+fn contains_narrow_float(ty: &DataType) -> bool {
+    use DataType::*;
+    match ty {
+        Float16 | Float32 => true,
+        List(item)
+        | ListView(item)
+        | LargeList(item)
+        | LargeListView(item)
+        | FixedSizeList(item, _) => contains_narrow_float(item.data_type()),
+        Struct(fields) => fields
+            .iter()
+            .any(|field| contains_narrow_float(field.data_type())),
+        _ => false,
+    }
+}
+
 fn total_parquet_cast(ty: &DataType) -> bool {
     use DataType::*;
     match ty {

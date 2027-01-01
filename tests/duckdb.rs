@@ -1865,7 +1865,7 @@ fn parquet_floats_keep_binary_values_and_nested_nulls() {
         .run("Measurements { id, reading, readings, absent, single, special }")
         .unwrap();
     let expected: Vec<Value> = serde_json::from_str(
-        r#"[{"id":1,"reading":0.30000000000000004,"readings":[{"reading":1e-12},null,{"reading":1e30},{"reading":null}],"absent":null,"single":0.10000000149011612,"special":["NaN","Infinity","-Infinity",null,1.25]}]"#,
+        r#"[{"id":1,"reading":0.30000000000000004,"readings":[{"reading":1e-12},null,{"reading":1e30},{"reading":null}],"absent":null,"single":0.1,"special":["NaN","Infinity","-Infinity",null,1.25]}]"#,
     ).unwrap();
     assert_eq!(rows, expected);
 
@@ -3685,6 +3685,43 @@ fn unused_parquet_columns_cannot_fail_a_query() {
             assert!(query.contains("expand"), "{query}: {plan:?}");
         }
     }
+}
+
+#[test]
+fn parquet_single_precision_floats_equal_their_decimal_spelling() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES
+                (1, 0.1::FLOAT, 0.1::DOUBLE, [0.1::FLOAT, NULL], {{'f': 0.1::FLOAT}}),
+                (2, 'nan'::FLOAT, 2.0, [], NULL),
+                (3, 16777216::FLOAT, 3.0, NULL, {{'f': 3.4028235e38::FLOAT}}),
+                (4, '-inf'::FLOAT, 4.0, NULL, {{'f': NULL}})) AS t(id, f, d, fs, o))
+             TO {} (FORMAT PARQUET)",
+            quote(&temp.0.join("F.parquet"))
+        ))
+        .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for query in [
+        "F | filter f == 0.1 { id }",
+        "F | filter f == d { id }",
+        "F | filter fs[0] == 0.1 { id }",
+        "F | filter o.f == 0.1 { id }",
+    ] {
+        assert_exact_rows(&db, query, r#"[{"id":1}]"#);
+    }
+    assert_exact_rows(
+        &db,
+        "F | filter f > 0.1 and f < 20000000 { id }",
+        r#"[{"id":3}]"#,
+    );
+    assert_exact_rows(
+        &db,
+        "F | order by id { f, fs, o }",
+        r#"[{"f":0.1,"fs":[0.1,null],"o":{"f":0.1}},{"f":"NaN","fs":[],"o":null},
+            {"f":16777216.0,"fs":null,"o":{"f":3.4028235e38}},{"f":"-Infinity","fs":null,"o":{"f":null}}]"#,
+    );
 }
 
 #[test]

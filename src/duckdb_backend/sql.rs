@@ -4,7 +4,10 @@ use duckdb::arrow::datatypes::DataType;
 
 use crate::{Error, Result, plan::*};
 
-use super::{DecimalInput, IntegerInput, Reader, Source, decimal_text_fits, total_parquet_cast};
+use super::{
+    DecimalInput, IntegerInput, Reader, Source, contains_narrow_float, decimal_text_fits,
+    total_parquet_cast,
+};
 
 pub(super) fn ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -391,8 +394,6 @@ impl Translator<'_> {
                                 &field.ty,
                                 &format!("{}: {}", source.path.display(), field.name),
                             )
-                        } else if inline {
-                            cast(&value, &field.ty)
                         } else {
                             let path = format!("{name}.{}", field.name);
                             let data_type = physical
@@ -692,13 +693,17 @@ impl Translator<'_> {
         path: &str,
         physical: Option<&DataType>,
     ) -> String {
-        if input == DecimalInput::Declared
+        let total = input == DecimalInput::Declared
             || !contains_kind(ty, &Kind::Decimal)
-            || physical.is_some_and(total_parquet_cast)
-        {
+            || physical.is_some_and(total_parquet_cast);
+        if total && !physical.is_some_and(contains_narrow_float) {
             return cast(value, ty);
         }
         match &ty.kind {
+            // Widen through the shortest spelling, so a stored 0.1 equals 0.1.
+            Kind::Float if physical.is_some_and(contains_narrow_float) => {
+                format!("CAST(CAST({value} AS VARCHAR) AS DOUBLE)")
+            }
             Kind::Decimal => checked_decimal(value, input, path),
             Kind::List(element) => {
                 let item = self.local();
@@ -735,7 +740,7 @@ impl Translator<'_> {
                     .join(", ");
                 format!("CASE WHEN {value} IS NULL THEN NULL ELSE struct_pack({fields}) END")
             }
-            _ => unreachable!("only Decimal and collections containing Decimal are checked"),
+            _ => cast(value, ty),
         }
     }
 

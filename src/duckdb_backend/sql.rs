@@ -1085,6 +1085,14 @@ impl Translator<'_> {
                         "division",
                     )
                 } else {
+                    let (left_sql, right_sql) = if mixes_nanoseconds(&left.ty, &right.ty) {
+                        (
+                            self.nanoseconds(&left_sql, &left.ty),
+                            self.nanoseconds(&right_sql, &right.ty),
+                        )
+                    } else {
+                        (left_sql, right_sql)
+                    };
                     let cheap_operands = |value: &Expr| {
                         matches!(value.node, Expression::Literal(_))
                             || direct_field(value, &[], scope)
@@ -1169,6 +1177,31 @@ impl Translator<'_> {
                 }
             }
         })
+    }
+
+    /// Count nanoseconds since 1970. Dates and coarser Timestamps reach far
+    /// beyond the years 1677 to 2262 that a nanosecond Timestamp can hold.
+    fn nanoseconds(&mut self, value: &str, ty: &Type) -> String {
+        let local = self.local();
+        let count = match ty.kind {
+            Kind::Date => {
+                format!("CAST({local} - DATE '1970-01-01' AS HUGEINT) * 86400000000000")
+            }
+            Kind::Timestamp(TimestampPrecision::Nanoseconds) => {
+                format!("CAST(epoch_ns({local}) AS HUGEINT)")
+            }
+            _ => format!("CAST(epoch_us(CAST({local} AS TIMESTAMP)) AS HUGEINT) * 1000"),
+        };
+        let infinity = "1000000000000000000000000000000::HUGEINT";
+        bind_value(
+            &local,
+            value,
+            &format!(
+                "CASE WHEN isfinite({local}) THEN {count} \
+                 WHEN {local} > DATE '1970-01-01' THEN {infinity} \
+                 WHEN {local} < DATE '1970-01-01' THEN -{infinity} END"
+            ),
+        )
     }
 
     fn ratio_of_scaled_units(&mut self, units: &str, right: &str) -> String {
@@ -1404,6 +1437,13 @@ impl Translator<'_> {
                 ELSE CAST(({sign}) || left({padded}, -9) || '.' || right({padded}, 9) AS DECIMAL(38,9)) END))[1]))[1]"
         )
     }
+}
+
+fn mixes_nanoseconds(left: &Type, right: &Type) -> bool {
+    let nanoseconds = Kind::Timestamp(TimestampPrecision::Nanoseconds);
+    let other =
+        |ty: &Type| ty.kind != nanoseconds && matches!(ty.kind, Kind::Date | Kind::Timestamp(_));
+    left.kind == nanoseconds && other(right) || right.kind == nanoseconds && other(left)
 }
 
 fn bind_value(name: &str, value: &str, body: &str) -> String {

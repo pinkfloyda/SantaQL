@@ -4428,3 +4428,49 @@ fn number_literals_are_never_rounded_silently() {
     let error = db.run(&tiny).unwrap_err().to_string();
     assert!(error.contains("out of range for Float"), "{error}");
 }
+
+#[test]
+fn nanosecond_timestamps_compare_with_dates_outside_their_range() {
+    let temp = TempDir::new();
+    fs::write(
+        temp.0.join("D.csv"),
+        "id,d\n1,1500-01-01\n2,1969-12-31\n3,2020-01-01\n4,9999-01-01\n5,\n6,infinity\n7,-infinity\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.0.join("D.schema.json"),
+        r#"{"id":"Integer","d":"Date"}"#,
+    )
+    .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (predicate, ids) in [
+        ("d < timestamp_ns('2020-01-01')", vec![1, 2, 7]),
+        ("d <= timestamp_ns('2020-01-01')", vec![1, 2, 3, 7]),
+        (
+            "d < timestamp_ns('2020-01-01 00:00:00.000000001')",
+            vec![1, 2, 3, 7],
+        ),
+        (
+            "timestamp_ns('1969-12-30 23:59:59.999999999') < d",
+            vec![2, 3, 4, 6],
+        ),
+        ("d == timestamp_ns('1969-12-31')", vec![2]),
+        ("d != timestamp_ns('1969-12-31')", vec![1, 3, 4, 6, 7]),
+        ("d == timestamp_ns('infinity')", vec![6]),
+        ("d > timestamp_ns('-infinity')", vec![1, 2, 3, 4, 6]),
+        (
+            "timestamp('1500-01-01') < timestamp_ns('2020-01-01') and id == 1",
+            vec![1],
+        ),
+        (
+            "timestamp('1969-12-31 23:59:59.999999') < timestamp_ns('1969-12-31 23:59:59.999999001') and id == 1",
+            vec![1],
+        ),
+    ] {
+        let rows = db
+            .run(&format!("D | filter {predicate} {{ id }} | order by id"))
+            .unwrap();
+        let expected: Vec<Value> = ids.into_iter().map(|id| json!({ "id": id })).collect();
+        assert_eq!(rows, expected, "{predicate}");
+    }
+}

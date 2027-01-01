@@ -713,7 +713,12 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error {
 }
 
 fn duckdb_error(error: duckdb::Error) -> Error {
-    Error(format!("DuckDB: {error}"))
+    let text = error.to_string();
+    // DuckDB's JSON reader suggests options that SantaQL does not expose.
+    let message = text
+        .split_once("\nTry setting '")
+        .map_or(text.as_str(), |(message, _)| message);
+    Error(format!("DuckDB: {message}"))
 }
 
 // Check a parsed decimal spelling without first rounding it through binary Float.

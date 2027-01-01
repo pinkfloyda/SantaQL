@@ -3458,6 +3458,22 @@ fn year_reads_dates_and_timestamps() {
 }
 
 #[test]
+fn json_duplicate_key_error_omits_backend_settings() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("T.json"), r#"[{"id":1,"id":2}]"#).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let error = db.run("T").unwrap_err().to_string();
+    assert!(
+        error.contains("T.json") && error.contains("duplicate key \"id\""),
+        "{error}"
+    );
+    assert!(
+        !error.contains("auto_detect") && !error.contains("ignore_errors"),
+        "{error}"
+    );
+}
+
+#[test]
 fn csv_rejects_title_lines_above_a_delimited_header() {
     let temp = TempDir::new();
     let path = temp.0.join("T.csv");

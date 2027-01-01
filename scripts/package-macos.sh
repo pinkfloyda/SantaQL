@@ -15,7 +15,14 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 root="$stage/$package"
 
+cargo fmt --all -- --check
+cargo test --locked --all-features
+cargo test --locked --no-default-features
 cargo build --locked --release
+for example in openalex earthquakes; do
+  python3 "examples/$example/check.py" "$binary"
+done
+python3 scripts/check_division.py "$binary"
 test "$("$binary" --version)" = "santaql $version"
 mkdir -p "$root/examples/travel/hotels" "$root/examples/travel/nycflights/data"
 install -m 755 "$binary" "$root/santaql"

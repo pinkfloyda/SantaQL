@@ -55,9 +55,15 @@ fn json_exact(raw: &str) -> String {
     let number = r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?";
     let tokens = string(&format!(r#""(?:[^"\\]|\\.)*"|{number}|[^"0-9-]+|."#));
     let number = string(&format!("^(?:{number})$"));
-    // Bare integers with at most 18 digits survive DuckDB's JSON parser
-    // exactly. This conservative search can also match inside strings.
-    let needs_quoting = string(r"[0-9][.eE][+-]?[0-9]|[0-9]{19}");
+    // DuckDB's JSON parser keeps integers of at most 18 digits exactly. It reads
+    // fractions as Double and writes the shortest spelling that gives the same
+    // Double, which is the original value for at most 15 digits. This
+    // conservative search can also match inside strings.
+    let long = (1..=15)
+        .map(|whole| format!(r"[0-9]{{{whole}}}\.[0-9]{{{}}}", 16 - whole))
+        .collect::<Vec<_>>()
+        .join("|");
+    let needs_quoting = string(&format!("[0-9][eE][+-]?[0-9]|[0-9]{{19}}|{long}"));
     format!(
         "(CASE WHEN regexp_matches(CAST({raw} AS VARCHAR), {needs_quoting}) THEN CAST(array_to_string(
             list_transform(regexp_extract_all(CAST({raw} AS VARCHAR), {tokens}),
@@ -2222,7 +2228,7 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     let message = string(&format!(
         "{path}: value cannot be represented without loss as Decimal(38,9){hint}"
     ));
-    let ordinary = if input == DecimalInput::Csv {
+    let ordinary = if input != DecimalInput::Native {
         // An ordinary fixed-point token with at most nine fractional digits
         // needs only the range check from the cast. DuckDB parses 18 digits
         // in 64-bit arithmetic, several times faster than 38, so use the wide

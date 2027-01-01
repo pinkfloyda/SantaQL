@@ -4756,6 +4756,41 @@ fn unused_csv_and_json_columns_cannot_fail_a_query() {
 }
 
 #[test]
+fn json_fractions_keep_their_exact_value_at_every_length() {
+    let temp = TempDir::new();
+    let mut values = Vec::new();
+    for digits in 1..=27 {
+        for scale in 0..=9.min(digits) {
+            let text = "1234567890987654321012345678"[..digits].to_owned();
+            let (whole, fraction) = text.split_at(digits - scale);
+            let whole = if whole.is_empty() { "0" } else { whole };
+            let fraction = if scale == 0 { "0" } else { fraction };
+            values.push(format!("{whole}.{fraction}"));
+            values.push(format!("-{whole}.{fraction}"));
+        }
+    }
+    let rows: Vec<_> = (0..)
+        .zip(&values)
+        .map(|(id, value)| format!(r#"{{"id":{id},"x":{value},"l":[{{"y":{value}}}]}}"#))
+        .collect();
+    fs::write(temp.0.join("T.jsonl"), rows.join("\n")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let plan = db.plan("T | order by id { x, y: l[0].y }").unwrap();
+    let (output, count) = db.execute_json(&plan).unwrap();
+    assert_eq!(count, values.len());
+    let found: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.trim().split_once(": "))
+        .map(|(_, value)| value.trim_end_matches(','))
+        .collect();
+    for (pair, value) in found.chunks(2).zip(&values) {
+        let scale = value.split_once('.').unwrap().1.len();
+        let expected = format!("{value}{}", "0".repeat(9 - scale));
+        assert_eq!(pair, [&expected, &expected], "{value}");
+    }
+}
+
+#[test]
 fn limit_returns_the_first_rows_of_a_file() {
     use std::fmt::Write as _;
 

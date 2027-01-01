@@ -108,10 +108,40 @@ fn add_record(schema: &mut Type, record: Value) -> Result<()> {
     if !record.is_object() {
         return error("a relation requires JSON objects as rows");
     }
+    if fits(schema, &record) {
+        return Ok(());
+    }
     let record = inferred(record)?;
     let previous = std::mem::replace(schema, Type::new(Kind::Null, true));
     *schema = merge(previous, record)?;
     Ok(())
+}
+
+/// Whether merging the type of a value would leave this type unchanged. Most
+/// records repeat the types of earlier ones.
+fn fits(ty: &Type, value: &Value) -> bool {
+    match (&ty.kind, value) {
+        (_, Value::Null) => ty.nullable,
+        (Kind::Boolean, Value::Bool(_)) | (Kind::String, Value::String(_)) => true,
+        (Kind::Integer, Value::Number(number)) => number.is_i64(),
+        (Kind::Decimal, Value::Number(number)) => {
+            let text = number.as_str();
+            text.len() <= 20 && !text.contains(['e', 'E']) && decimal_text_fits(text)
+        }
+        (Kind::Float, Value::Number(number)) => {
+            number.is_i64() || number.as_str().contains(['.', 'e', 'E'])
+        }
+        (Kind::List(element), Value::Array(values)) => {
+            values.iter().all(|value| fits(element, value))
+        }
+        (Kind::Object(fields), Value::Object(values)) => values.iter().all(|(name, value)| {
+            fields
+                .iter()
+                .find(|field| field.name == *name)
+                .is_some_and(|field| fits(&field.ty, value))
+        }),
+        _ => false,
+    }
 }
 
 struct ArrayRows<'a> {

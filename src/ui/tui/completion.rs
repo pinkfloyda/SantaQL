@@ -17,6 +17,20 @@ const STAGES: &[&str] = &[
     "distinct",
 ];
 
+// Each entry ends at the parenthesis so that its argument comes next.
+const FUNCTIONS: &[(&str, &str)] = &[
+    ("collect(", "List"),
+    ("date(", "Date"),
+    ("decimal(", "Decimal"),
+    ("flatten(", "List"),
+    ("float(", "Float"),
+    ("length(", "Integer"),
+    ("timestamp(", "Timestamp"),
+    ("timestamp_ns(", "Timestamp(ns)"),
+    ("timestamp_tz(", "TimestampTZ"),
+    ("year(", "Integer"),
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Suggestion {
     pub value: String,
@@ -98,6 +112,12 @@ impl Completion {
                         .keys()
                         .map(|name| suggestion(display_name(name), "alias")),
                 );
+                // A brace or comma in a projection is followed by a field name.
+                let names_field =
+                    in_projection && last.is_some_and(|token| token.is('{') || token.is(','));
+                if !names_field {
+                    items.extend(FUNCTIONS.iter().map(|(name, ty)| suggestion(*name, *ty)));
+                }
                 items
             }
         } else {
@@ -687,6 +707,23 @@ mod tests {
             "Hotel { x: [",
         ] {
             assert!(options(draft).contains(&"id".into()), "{draft}");
+        }
+    }
+
+    #[test]
+    fn value_functions_are_suggested_where_a_value_can_start() {
+        assert_eq!(options("Hotel { x: len"), ["length("]);
+        assert_eq!(options("Hotel { x: dat"), ["date("]);
+        assert_eq!(options("Hotel | filter len"), ["length("]);
+        assert_eq!(options("Hotel { x: year(da"), ["date("]);
+        assert!(options("Hotel { len").is_empty());
+        assert!(options("Hotel { name, len").is_empty());
+        assert!(options("Hotel { x: name len").is_empty());
+        for (name, _) in FUNCTIONS {
+            let message = compile(&format!("Hotel {{ x: {name}) }}"), &catalog())
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("unknown value function"), "{message}");
         }
     }
 

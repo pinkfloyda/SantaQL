@@ -248,6 +248,8 @@ pub(super) struct App {
     responses: Receiver<Update>,
     interrupt: Arc<duckdb::InterruptHandle>,
     disconnected: bool,
+    /// A tab and its unsaved draft after one request to close it.
+    closing: Option<(usize, String)>,
 }
 
 impl App {
@@ -265,6 +267,7 @@ impl App {
             responses,
             interrupt,
             disconnected: false,
+            closing: None,
         })
     }
 
@@ -727,6 +730,9 @@ impl App {
                 }
             }
             TabAction::Close(id) => {
+                if !self.confirm_close(id) {
+                    return;
+                }
                 let was_current = self.tabs.current().is_some_and(|tab| tab.id == id);
                 if !self.tabs.close(id) || !was_current {
                     return;
@@ -741,6 +747,20 @@ impl App {
         }
         self.set_focus(Focus::Editor);
         self.refresh_editor();
+    }
+
+    /// Nothing saves a draft, so ask once more before discarding its text.
+    fn confirm_close(&mut self, id: usize) -> bool {
+        let draft = self.tabs.items.iter().find(|tab| tab.id == id);
+        let request = (id, draft.map_or_else(String::new, |tab| tab.editor.text()));
+        if request.1.trim().is_empty() || self.closing.as_ref() == Some(&request) {
+            self.closing = None;
+            return true;
+        }
+        self.closing = Some(request);
+        self.panel_mut().status =
+            format!("Query {id} has an unsaved draft. Close it again to discard the text");
+        false
     }
 
     fn close_current(&mut self) {
@@ -788,6 +808,7 @@ impl App {
     }
 
     fn submit(&mut self, job: Job, label: String) {
+        self.closing = None;
         if self.busy.is_some() {
             return;
         }
@@ -1018,6 +1039,27 @@ mod tests {
         assert!(!app.editing());
         assert!(!app.quit);
         assert!(app.focus == Focus::Command);
+    }
+
+    #[test]
+    fn closing_a_tab_with_text_needs_a_second_request() {
+        let mut app = App::new().unwrap();
+        let areas = Areas::default();
+        let close = Event::Key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        app.open_editor();
+        app.event(Event::Paste("Hotel".into()), &areas);
+        app.event(close.clone(), &areas);
+        assert!(app.editing() && app.status().contains("unsaved draft"));
+        // An edit after the warning asks again.
+        app.event(Event::Paste(" { id }".into()), &areas);
+        app.event(close.clone(), &areas);
+        assert!(app.editing());
+        app.event(close.clone(), &areas);
+        assert!(!app.editing());
+        // An empty draft closes at once.
+        app.open_editor();
+        app.event(close, &areas);
+        assert!(!app.editing());
     }
 
     #[test]

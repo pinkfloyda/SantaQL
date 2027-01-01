@@ -148,7 +148,7 @@ In Normal mode, cuts and yanks use the same paste buffer. Use `d$` to cut to the
 - Click **[+]** or enter `new` to open a query tab. Click its title or enter `tab 2` to switch tabs. Click **[x]** or enter `close` to close a tab.
 - Press Up and Down at the command prompt to browse history. Enter reruns the selected command.
 
-Ctrl+G cancels the active query and preserves the last completed result. Ctrl+D closes the active tab and Esc clears the command prompt. Results wrap to the output pane width. Drag or Shift-click to select a range, then right-click to copy it. Ctrl+A, Ctrl+C, and Ctrl+V select all, copy, and paste. On macOS, Command+A, Command+C, and Command+V also work when the terminal forwards them. Interactive loads sample CSV and JSON for schema inference. Queries still read all rows.
+Ctrl+G cancels the active query and preserves the last completed result. Ctrl+D closes the active tab, and asks for a second press if the tab contains text. Esc clears the command prompt. Results wrap to the output pane width. Drag or Shift-click to select a range, then right-click to copy it. Ctrl+A, Ctrl+C, and Ctrl+V select all, copy, and paste. On macOS, Command+A, Command+C, and Command+V also work when the terminal forwards them. Interactive loads sample CSV and JSON for schema inference. Queries still read all rows.
 
 Tabs have separate drafts and results and share the loaded catalog.
 Press Tab after `load` to complete a folder or data file, or after `schema` to complete a loaded table name.

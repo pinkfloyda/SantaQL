@@ -21,6 +21,7 @@ quit            Exit the workspace
 Use quotes around a path with spaces. Click Query on the welcome screen to open a draft.
 Click Query or press Ctrl+R to run the draft. Shift+Tab cycles focus.
 Click [+] or press Ctrl+T for a new tab. Click a tab's [x] or press Ctrl+D to close it.
+Closing a tab that has text asks once more, because drafts are not saved.
 Press Tab after load or schema for paths or table names. Esc clears the prompt.
 Press Up and Down at the command prompt to browse history. Ctrl+L clears output.
 In the draft, use i to insert, Esc for Normal mode, v to select text, and V to select lines.

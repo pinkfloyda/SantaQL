@@ -1259,7 +1259,7 @@ fn collection_inside_a_list_map_preserves_outer_aliases_nulls_and_duplicates() {
     fs::copy(examples().join("Product.csv"), temp.0.join("Product.csv")).unwrap();
     let db = Database::open_folder(&temp.0).unwrap();
     let query = "Batch [b] { id, items [i] {
-        code, best: collect(Product | filter sku == i.code and active
+        code, best: collect(Product | filter sku == i.code and boolean(active)
                             | order by stock desc | limit 1 { stock, parent: b.id })[0]
     } } | order by id";
     assert_eq!(
@@ -4848,4 +4848,66 @@ fn collect_in_a_condition_works_in_left_joins_and_beside_or() {
     let nested = "U { z: collect(U [x] | left join V [v] on x.id == length(collect(V)) { id }) }";
     let error = db.run(nested).unwrap_err().to_string();
     assert!(error.contains("left join inside a nested query"), "{error}");
+}
+
+#[test]
+fn csv_words_stay_text_until_boolean_converts_them() {
+    let temp = TempDir::new();
+    let path = temp.0.join("T.csv");
+    let mut contents = String::from("id,a\n");
+    for id in 1..=5000 {
+        contents.push_str(&format!("{id},{}\n", ["true", "FALSE"][id % 2]));
+    }
+    fs::write(&path, &contents).unwrap();
+    for sample in [None, Some(2048)] {
+        let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+        assert_exact_rows(&db, "T | filter id == 1", r#"[{"id":1,"a":"FALSE"}]"#);
+        assert_exact_rows(
+            &db,
+            "T | filter boolean(a) | stats { n: count() }",
+            r#"[{"n":2500}]"#,
+        );
+        let error = db.run("T | filter a").unwrap_err().to_string();
+        assert!(error.contains("boolean(...)"), "{error}");
+    }
+
+    fs::write(
+        &path,
+        "id,a\n1,t\n2,F\n3,Yes\n4,no\n5,Y\n6,n\n7,1\n8,0\n9,\n10, True \n",
+    )
+    .unwrap();
+    let expected = json!([
+        true, false, true, false, true, false, true, false, null, true
+    ]);
+    let query = "T | order by id | stats { a: collect(boolean(a)) }";
+    let values = |db: &Database| {
+        let rows = db.run("T { id, b: boolean(a) } | order by id").unwrap();
+        Value::from_iter(rows.iter().map(|row| row["b"].clone()))
+    };
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_eq!(db.run(query).unwrap().len(), 1);
+    assert_eq!(values(&db), expected);
+    // A declared Boolean reads the same spellings, and converting it again is harmless.
+    let sidecar = temp.0.join("T.schema.json");
+    fs::write(&sidecar, r#"{"a":"Boolean"}"#).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_eq!(values(&db), expected);
+    assert_eq!(db.run("T | filter a").unwrap().len(), 5);
+
+    fs::write(&path, "id,a\n1,true\n2,unknown\n").unwrap();
+    for (query, declared) in [("T | filter boolean(a)", false), ("T | filter a", true)] {
+        if !declared {
+            fs::remove_file(&sidecar).unwrap();
+        } else {
+            fs::write(&sidecar, r#"{"a":"Boolean"}"#).unwrap();
+        }
+        let db = Database::open_folder(&temp.0).unwrap();
+        let error = db.run(query).unwrap_err().to_string();
+        assert!(
+            error.contains("expected true or false") && error.contains("unknown"),
+            "{error}"
+        );
+    }
+    let error = db.plan("T { b: boolean(id) }").unwrap_err().to_string();
+    assert!(error.contains("boolean does not accept Integer"), "{error}");
 }

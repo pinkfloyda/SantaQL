@@ -227,7 +227,7 @@ Hotel [h] {
         kind,
         stays: collect(
             Booking
-            | filter hotelId == h.id and kind == r.kind and confirmed
+            | filter hotelId == h.id and kind == r.kind and boolean(confirmed)
             { id, nights, cost: nights * r.nightly }
             | order by id
         ),

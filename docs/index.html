@@ -177,7 +177,7 @@
             Booking
             | filter hotelId == h.id
                 and kind == r.kind
-                and confirmed
+                and boolean(confirmed)
             {
                 id,
                 nights,

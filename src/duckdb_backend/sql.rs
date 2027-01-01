@@ -401,6 +401,13 @@ impl Translator<'_> {
                                 IntegerInput::Declared,
                             )
                         } else if matches!(source.reader, Reader::Csv { .. })
+                            && field.ty.kind == Kind::Boolean
+                        {
+                            checked_boolean(
+                                &value,
+                                &format!("{}: {}", source.path.display(), field.name),
+                            )
+                        } else if matches!(source.reader, Reader::Csv { .. })
                             && matches!(field.ty.kind, Kind::Timestamp(_))
                         {
                             checked_timestamp(
@@ -1483,6 +1490,7 @@ impl Translator<'_> {
                     (Kind::Decimal, Kind::String) => {
                         checked_decimal(&value, DecimalInput::Text, "decimal()")
                     }
+                    (Kind::Boolean, Kind::String) => checked_boolean(&value, "boolean()"),
                     (Kind::Timestamp(_), Kind::String) => {
                         checked_timestamp(&value, &expr.ty, "timestamp()")
                     }
@@ -2219,6 +2227,16 @@ fn total_condition(expr: &Expr, operand: &dyn Fn(&Expr) -> bool) -> bool {
 
 /// DuckDB drops a UTC offset when it casts text to TIMESTAMP, but applies it for
 /// TIMESTAMP_NS. Reject offsets other than zero so neither changes the instant.
+/// Accept true, t, yes, y, and 1, and their opposites, in any capitalization.
+fn checked_boolean(value: &str, path: &str) -> String {
+    let message = string(&format!(
+        "{path}: expected true or false, yes or no, t or f, y or n, or 1 or 0, found "
+    ));
+    format!(
+        "CASE WHEN {value} IS NULL THEN NULL ELSE coalesce(TRY_CAST(trim({value}) AS BOOLEAN), error({message} || to_json({value})::VARCHAR)) END"
+    )
+}
+
 fn checked_timestamp(value: &str, ty: &Type, path: &str) -> String {
     let offset =
         string(r":[0-9]{1,2}(?:\.[0-9]*)?[[:space:]]*[+-][0-9:]*[1-9][0-9:]*[[:space:]]*$");

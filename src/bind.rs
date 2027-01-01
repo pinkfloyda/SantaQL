@@ -479,6 +479,7 @@ impl Binder<'_> {
 
     fn call(&mut self, name: &str, args: Vec<Value>, scope: &Scope) -> Result<Expr> {
         let conversion = match name {
+            "boolean" => Some(Kind::Boolean),
             "float" => Some(Kind::Float),
             "decimal" => Some(Kind::Decimal),
             "date" => Some(Kind::Date),
@@ -500,6 +501,7 @@ impl Binder<'_> {
         if let Some(kind) = conversion {
             if !matches!(arg.ty.kind, Kind::String | Kind::Null)
                 && !(matches!(kind, Kind::Decimal | Kind::Float) && arg.ty.numeric())
+                && !(kind == Kind::Boolean && arg.ty.kind == Kind::Boolean)
             {
                 return error(format!("{name} does not accept {}", arg.ty));
             }
@@ -690,7 +692,12 @@ fn boolean(ty: &Type) -> Result<()> {
     if matches!(ty.kind, Kind::Boolean | Kind::Null) {
         Ok(())
     } else {
-        error(format!("expected a Boolean, found {ty}"))
+        let hint = if ty.kind == Kind::String {
+            "; convert it with boolean(...)"
+        } else {
+            ""
+        };
+        error(format!("expected a Boolean, found {ty}{hint}"))
     }
 }
 

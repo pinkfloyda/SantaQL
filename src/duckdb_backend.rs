@@ -489,11 +489,13 @@ impl Database {
     ) -> Result<(Reader, Schema)> {
         let stamp = file_stamp(path);
         let sample_size = sample.map_or(-1, |rows| rows as i64);
+        // Text such as true, F, or yes says nothing about whether it was meant as
+        // a Boolean, so it stays a String until a query or sidecar converts it.
         // DuckDB's Integer and Double inference treats zero-padded values as
         // identifiers, while its Decimal candidate accepts them as numbers.
         let options = |skip: usize| {
             format!(
-                "{filename}, header = true, skip = {skip}, sample_size = {sample_size}, auto_type_candidates = ['BOOLEAN', 'BIGINT', 'DOUBLE', 'VARCHAR']"
+                "{filename}, header = true, skip = {skip}, sample_size = {sample_size}, auto_type_candidates = ['BIGINT', 'DOUBLE', 'VARCHAR']"
             )
         };
         let sniff = |skip: usize, more: &str| {
@@ -568,7 +570,6 @@ impl Database {
                     "BIGINT" | "DOUBLE" if content.text() => Kind::String,
                     // Decimal has no NaN or infinity.
                     "BIGINT" | "DOUBLE" if content.non_finite => Kind::Float,
-                    "BOOLEAN" => Kind::Boolean,
                     "BIGINT" => Kind::Integer,
                     // Keep the raw spelling and apply SantaQL's Decimal check
                     // during execution rather than converting it through Double.

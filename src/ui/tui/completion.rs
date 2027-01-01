@@ -19,6 +19,7 @@ const STAGES: &[&str] = &[
 
 // Each entry ends at the parenthesis so that its argument comes next.
 const FUNCTIONS: &[(&str, &str)] = &[
+    ("boolean(", "Boolean"),
     ("collect(", "List"),
     ("date(", "Date"),
     ("decimal(", "Decimal"),

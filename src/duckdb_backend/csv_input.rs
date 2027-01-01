@@ -186,6 +186,8 @@ impl Dialect {
     /// Title lines above a header can make the whole file sniff as one column.
     /// Treat the first split record as a header when the next record has the
     /// same width. Uneven punctuation in one-column text does not match.
+    /// Semicolons and bars are common inside text, so those also need a column
+    /// of numbers under a name.
     fn reject_title_lines(self, path: &Path) -> Result<()> {
         for &delimiter in self.delimiters() {
             let option = Self {
@@ -195,7 +197,7 @@ impl Dialect {
             };
             let mut reader = option.reader(path)?;
             let mut row = StringRecord::new();
-            let mut header = None;
+            let mut header: Option<(usize, StringRecord)> = None;
             for number in 1..=TITLE_SEARCH_RECORDS + 1 {
                 if !reader
                     .read_record(&mut row)
@@ -203,9 +205,16 @@ impl Dialect {
                 {
                     break;
                 }
-                match header {
-                    Some((record, width)) => {
-                        if row.len() == width {
+                match &header {
+                    Some((record, names)) => {
+                        let width = names.len();
+                        let number = |text: &str| text.trim().parse::<f64>().is_ok();
+                        let certain = matches!(delimiter, b',' | b'\t')
+                            || names
+                                .iter()
+                                .zip(&row)
+                                .any(|(name, value)| !number(name) && number(value));
+                        if row.len() == width && certain {
                             return error(format!(
                                 "{}: CSV record 1 has one field, but record {record} starts a table of {width} fields separated by {:?}; \
                                  remove the lines above the header, or quote the values if this is a one-column file",
@@ -215,7 +224,7 @@ impl Dialect {
                         }
                         break;
                     }
-                    None if row.len() > 1 => header = Some((number, row.len())),
+                    None if row.len() > 1 => header = Some((number, row.clone())),
                     None => {}
                 }
             }

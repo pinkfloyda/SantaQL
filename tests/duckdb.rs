@@ -4042,6 +4042,12 @@ fn csv_title_check_keeps_single_column_files() {
             vec!["a, b, c", "hello, world", "plain"],
         ),
         ("note\nx\ny\n", vec!["x", "y"]),
+        // Semicolons and bars alone do not make a table.
+        (
+            "note\nbuy milk; eggs\ncall Ann; Bob\n",
+            vec!["buy milk; eggs", "call Ann; Bob"],
+        ),
+        ("note\na|b\nc|d\n", vec!["a|b", "c|d"]),
     ] {
         fs::write(temp.0.join("T.csv"), contents).unwrap();
         for sample in [None, Some(1)] {

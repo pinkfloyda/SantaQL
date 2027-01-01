@@ -1700,7 +1700,13 @@ fn csv_decimal_import_checks_original_precision() {
         r#"[{"id":"A","reading":1234567890123456.123456789},{"id":"B","reading":0.000000001},{"id":"C","reading":0.100000000}]"#,
     ).unwrap();
     assert_eq!(actual, expected);
-    for name in ["Tiny", "Fraction", "Huge", "Nan", "Infinity"] {
+    for name in ["Nan", "Infinity"] {
+        assert_eq!(
+            database.run(&format!("{name} {{ reading }}")).unwrap(),
+            [json!({ "reading": if name == "Nan" { "NaN" } else { name } })]
+        );
+    }
+    for name in ["Tiny", "Fraction", "Huge"] {
         let error = database.run(&format!("{name} {{ reading }}")).unwrap_err();
         assert!(
             error.to_string().contains(&format!(
@@ -3445,6 +3451,65 @@ fn unzoned_timestamps_reject_utc_offsets() {
             }
         }
     }
+}
+
+#[test]
+fn csv_infers_float_for_nan_and_strings_for_exponent_codes() {
+    let temp = TempDir::new();
+    let path = temp.0.join("T.csv");
+    for (values, ty) in [
+        (["2.5", "nan", "1"], "Float"),
+        (["1", "2", "-Inf"], "Float"),
+        (["12E4", "13E05", "7E1"], "String"),
+        (["12E4", "", "7E1"], "String"),
+        (["12E4", "13", "7E1"], "Decimal"),
+        (["12e4", "13e5", "7e1"], "Decimal"),
+        (["1.2E4", "1.3E4", "7.0E1"], "Decimal"),
+        (["1e-3", "1e-4", "1e+5"], "Decimal"),
+        (["nancy", "inf", "nan"], "String"),
+    ] {
+        let body: String = (0..)
+            .zip(values)
+            .map(|(id, value)| format!("{id},{value}\n"))
+            .collect();
+        fs::write(&path, format!("id,x\n{body}")).unwrap();
+        for sample in [None, Some(3)] {
+            let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+            assert_eq!(format!("{:#}", db.catalog()["T"][1].ty), ty, "{values:?}");
+            assert_eq!(db.run("T { id }").unwrap().len(), 3);
+            if ty == "String" {
+                let rows = db.run("T | order by id").unwrap();
+                for (row, value) in rows.iter().zip(values) {
+                    assert_eq!(row["x"].as_str().unwrap_or(""), value);
+                }
+            }
+        }
+    }
+    // A sample that misses the NaN must agree with full inference.
+    fs::write(&path, "id,x\n1,2\n2,nan\n").unwrap();
+    let db = Database::open_folder_with_sample(&temp.0, Some(1)).unwrap();
+    assert_exact_rows(
+        &db,
+        "T | order by id",
+        r#"[{"id":1,"x":2.0},{"id":2,"x":"NaN"}]"#,
+    );
+    // A replaced file keeps the String type instead of reading a number.
+    fs::write(&path, "id,x\n1,12E4\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    fs::write(&path, "id,x\n1,12E4\n2,13E5\n").unwrap();
+    assert_exact_rows(
+        &db,
+        "T | order by id { x }",
+        r#"[{"x":"12E4"},{"x":"13E5"}]"#,
+    );
+    // An explicit declaration wins over both rules.
+    fs::write(temp.0.join("T.schema.json"), r#"{"x":"Decimal"}"#).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    assert_exact_rows(
+        &db,
+        "T | order by id { x }",
+        r#"[{"x":120000.000000000},{"x":1300000.000000000}]"#,
+    );
 }
 
 #[test]

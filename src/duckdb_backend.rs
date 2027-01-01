@@ -429,7 +429,7 @@ impl Database {
         })?;
         let dialect = csv_input::Dialect::detected(&delimiter, &quote, &escape, &comment)
             .map_err(|error| Error(format!("{}: {error}", path.display())))?;
-        dialect.validate(path, Some(detected.len()))?;
+        let contents = dialect.validate(path, Some(detected.len()))?;
         if skip != 0 {
             return error(format!(
                 "{}: CSV dialect inference would skip {skip} records before the header",
@@ -438,8 +438,13 @@ impl Database {
         }
         let mut schema = detected
             .into_iter()
-            .map(|[name, physical]| {
+            .zip(&contents)
+            .map(|([name, physical], content)| {
                 let kind = match physical.as_str() {
+                    // Decimal has no NaN or infinity.
+                    "BIGINT" | "DOUBLE" if content.non_finite => Kind::Float,
+                    // Codes such as 12E4 would otherwise load as 120000.
+                    "DOUBLE" if content.only_codes() => Kind::String,
                     "BOOLEAN" => Kind::Boolean,
                     "BIGINT" => Kind::Integer,
                     // Keep the raw spelling and apply SantaQL's Decimal check
@@ -457,6 +462,12 @@ impl Database {
             })
             .collect::<Result<Schema>>()?;
 
+        let codes: Vec<_> = schema
+            .iter()
+            .zip(&contents)
+            .filter(|(field, content)| field.ty.kind == Kind::String && content.only_codes())
+            .map(|(field, _)| field.name.clone())
+            .collect();
         let sidecar = path.with_extension("schema.json");
         let mut declared_names = BTreeSet::new();
         if let Some(declarations) = json_schema::read_sidecar(&sidecar)? {
@@ -485,10 +496,14 @@ impl Database {
         let inferred_numbers: BTreeSet<_> = schema
             .iter()
             .filter(|field| {
-                matches!(field.ty.kind, Kind::Integer | Kind::Decimal)
+                matches!(field.ty.kind, Kind::Integer | Kind::Decimal | Kind::Float)
                     && !declared_names.contains(&field.name)
             })
             .map(|field| field.name.clone())
+            .collect();
+        let inferred_codes: BTreeSet<_> = codes
+            .into_iter()
+            .filter(|name| !declared_names.contains(name))
             .collect();
         let declared_integers: BTreeSet<_> = schema
             .iter()
@@ -517,7 +532,9 @@ impl Database {
         let overrides = schema
             .iter()
             .filter(|field| {
-                declared_names.contains(&field.name) || inferred_numbers.contains(&field.name)
+                declared_names.contains(&field.name)
+                    || inferred_numbers.contains(&field.name)
+                    || inferred_codes.contains(&field.name)
             })
             .map(|field| column(field, true))
             .collect::<Vec<_>>()

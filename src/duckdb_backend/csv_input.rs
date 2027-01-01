@@ -19,6 +19,46 @@ pub(super) struct Dialect {
     comment: Option<u8>,
 }
 
+/// What a column's text says beyond the type DuckDB infers from it.
+#[derive(Clone, Default)]
+pub(super) struct Contents {
+    pub(super) non_finite: bool,
+    codes: bool,
+    numbers: bool,
+}
+
+impl Contents {
+    fn add(&mut self, field: &[u8]) {
+        let field = field.trim_ascii();
+        let Some(last) = field.last() else {
+            return;
+        };
+        if last.is_ascii_alphabetic() {
+            let word = field.strip_prefix(b"-").or(field.strip_prefix(b"+"));
+            let word = word.unwrap_or(field);
+            self.non_finite |= [b"nan".as_slice(), b"inf", b"infinity"]
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name));
+        }
+        // One ordinary value settles the question for the whole column.
+        if !self.numbers {
+            let mut parts = field.split(|byte| *byte == b'E');
+            let digits = |part: Option<&[u8]>| {
+                part.is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
+            };
+            let code = digits(parts.next()) && digits(parts.next()) && parts.next().is_none();
+            self.codes |= code;
+            self.numbers |= !code;
+        }
+    }
+
+    /// Every present value is digits, a capital E, and digits, such as 12E4.
+    /// Lowercase exponents and those with a sign or point remain numbers.
+    pub(super) fn only_codes(&self) -> bool {
+        self.codes && !self.numbers
+    }
+}
+
 impl Dialect {
     pub(super) fn detected(
         delimiter: &str,
@@ -53,7 +93,11 @@ impl Dialect {
             .map_err(|error| csv_error(path, error))
     }
 
-    pub(super) fn validate(self, path: &Path, inferred_width: Option<usize>) -> Result<()> {
+    pub(super) fn validate(
+        self,
+        path: &Path,
+        inferred_width: Option<usize>,
+    ) -> Result<Vec<Contents>> {
         let mut dialect = self;
         if inferred_width.is_none_or(|width| width <= 1) {
             // A ragged multi-column file can win sniffing as one column
@@ -86,10 +130,10 @@ impl Dialect {
     }
 
     pub(super) fn validate_replacement(self, path: &Path) -> Result<()> {
-        self.validate_records(path, None)
+        self.validate_records(path, None).map(|_| ())
     }
 
-    fn validate_records(self, path: &Path, inferred_width: Option<usize>) -> Result<()> {
+    fn validate_records(self, path: &Path, inferred_width: Option<usize>) -> Result<Vec<Contents>> {
         let mut reader = self.reader(path)?;
         let mut row = StringRecord::new();
         if !reader
@@ -102,6 +146,7 @@ impl Dialect {
         if expected == 1 {
             self.reject_title_lines(path)?;
         }
+        let mut contents = vec![Contents::default(); expected];
         let mut number = 1;
         while reader
             .read_record(&mut row)
@@ -115,6 +160,9 @@ impl Dialect {
                     row.len()
                 ));
             }
+            for (content, field) in contents.iter_mut().zip(&row) {
+                content.add(field.as_bytes());
+            }
         }
         if let Some(inferred) = inferred_width
             && inferred != expected
@@ -124,7 +172,7 @@ impl Dialect {
                 path.display()
             ));
         }
-        Ok(())
+        Ok(contents)
     }
 
     /// Title lines above a header can make the whole file sniff as one column.

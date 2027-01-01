@@ -6,7 +6,7 @@ SantaQL queries tables and nested data with concise, readable pipelines. You can
 
 **v0.0.11**
 
-Download the [v0.0.11 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.11/santaql-0.0.11-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.11). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, JSON, JSONL, and Parquet locally.
+Download the [v0.0.11 archive for macOS on Apple Silicon](https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.11/santaql-0.0.11-macos-arm64.tar.gz), or view the [release and checksum](https://github.com/pinkfloyda/SantaQL/releases/tag/v0.0.11). The archive includes the interactive workspace, bundled DuckDB, and the hotel and NYC flights samples. SantaQL reads CSV, TSV, JSON, JSONL, and Parquet locally.
 
 ### Direct install with curl
 

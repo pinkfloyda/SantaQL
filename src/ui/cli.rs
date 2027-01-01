@@ -18,7 +18,7 @@ const USAGE: &str = "Usage: santaql DATA_DIRECTORY QUERY_FILE
        santaql [--data DIRECTORY] [--plan | --sql] QUERY_FILE
        santaql [--data DIRECTORY] [--plan | --sql] --query QUERY
 
-A file stem is the relation name. Reads CSV, JSON, JSONL, and Parquet.
+A file stem is the relation name. Reads CSV, TSV, JSON, JSONL, and Parquet.
 Use - as QUERY_FILE to read from standard input. Results are a JSON array.
 Use --plan to print the logical plan and result schema.
 Use --scan to print the schemas of the relations in the data directory.

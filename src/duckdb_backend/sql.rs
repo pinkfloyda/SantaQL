@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use duckdb::arrow::datatypes::DataType;
 
@@ -230,6 +230,7 @@ pub(super) fn lower(
         stages: Vec::new(),
         named: BTreeMap::new(),
         next_local: 0,
+        used: used_names(plan),
     };
     let result = match &plan.node {
         Relation::Order {
@@ -256,6 +257,9 @@ struct Translator<'a> {
     stages: Vec<String>,
     named: BTreeMap<String, String>,
     next_local: u32,
+    /// Field names that can affect the result. Other Parquet columns are not
+    /// converted, so a value SantaQL cannot represent there does no harm.
+    used: BTreeSet<String>,
 }
 
 impl Translator<'_> {
@@ -280,9 +284,9 @@ impl Translator<'_> {
             .get(name)
             .and_then(Source::parquet_fields)
             .is_some_and(|fields| {
-                fields
-                    .iter()
-                    .all(|field| total_parquet_cast(field.data_type()))
+                fields.iter().all(|field| {
+                    total_parquet_cast(field.data_type()) || !self.used.contains(field.name())
+                })
             })
             && self.catalog.get(name) == Some(&plan.schema)
     }
@@ -353,7 +357,11 @@ impl Translator<'_> {
                     .map(|field| {
                         let column = ident(&field.name);
                         let value = format!("q.{column}");
-                        let value = if let Reader::JsonTokens { integer_input, .. } = &source.reader {
+                        let value = if matches!(source.reader, Reader::Parquet { .. })
+                            && !self.used.contains(&field.name)
+                        {
+                            cast("NULL", &field.ty)
+                        } else if let Reader::JsonTokens { integer_input, .. } = &source.reader {
                             let path = format!("{}: {}", source.path.display(), field.name);
                             let pointer = json_pointer(&field.name);
                             if let Some(input) = integer_input && field.ty.kind == Kind::Integer {
@@ -1488,6 +1496,119 @@ fn direct_field(value: &Expr, rows: &[(Binding, &[Field])], outer: &Scope<'_>) -
             .iter()
             .any(|field| field.name == name && field.ty.kind == value.ty.kind)
     })
+}
+
+fn used_names(plan: &Plan) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    add_schema(&plan.schema, &mut names);
+    add_plan(plan, &mut names);
+    names
+}
+
+fn add_schema(fields: &[Field], names: &mut BTreeSet<String>) {
+    for field in fields {
+        names.insert(field.name.clone());
+        add_type(&field.ty, names);
+    }
+}
+
+fn add_type(ty: &Type, names: &mut BTreeSet<String>) {
+    match &ty.kind {
+        Kind::Object(fields) => add_schema(fields, names),
+        Kind::List(element) => add_type(element, names),
+        _ => {}
+    }
+}
+
+fn add_plan(plan: &Plan, names: &mut BTreeSet<String>) {
+    match &plan.node {
+        Relation::Scan(_) => {}
+        Relation::Named { input, .. } => add_plan(input, names),
+        Relation::Filter {
+            input, predicate, ..
+        } => {
+            add_plan(input, names);
+            add_expr(predicate, names);
+        }
+        Relation::Project { input, fields, .. } => {
+            add_plan(input, names);
+            fields.iter().for_each(|field| add_expr(&field.expr, names));
+        }
+        Relation::Join {
+            left, right, on, ..
+        } => {
+            add_plan(left, names);
+            add_plan(right, names);
+            add_expr(on, names);
+        }
+        Relation::Expand { input, list, .. } => {
+            add_plan(input, names);
+            add_expr(list, names);
+        }
+        Relation::Aggregate {
+            input,
+            keys,
+            aggregates,
+            ..
+        } => {
+            add_plan(input, names);
+            keys.iter().for_each(|key| add_expr(&key.expr, names));
+            for argument in aggregates.iter().filter_map(|item| item.argument.as_ref()) {
+                add_expr(argument, names);
+            }
+        }
+        // These depend on whole rows: Distinct compares them, and a limited
+        // Order breaks ties with them.
+        Relation::Distinct(input) => {
+            add_schema(&input.schema, names);
+            add_plan(input, names);
+        }
+        Relation::Order {
+            input, keys, limit, ..
+        } => {
+            if limit.is_some() {
+                add_schema(&input.schema, names);
+            }
+            add_plan(input, names);
+            keys.iter().for_each(|key| add_expr(&key.expr, names));
+        }
+        Relation::Limit { input, .. } => add_plan(input, names),
+    }
+}
+
+fn add_expr(expr: &Expr, names: &mut BTreeSet<String>) {
+    use Expression::*;
+    match &expr.node {
+        Literal(_) => {}
+        // A whole record escapes unless a field is taken from it.
+        Ref(_) => add_type(&expr.ty, names),
+        Field(input, name) => {
+            names.insert(name.clone());
+            if !matches!(input.node, Ref(_)) {
+                add_expr(input, names);
+            }
+        }
+        Collect(plan) => {
+            add_schema(&plan.schema, names);
+            add_plan(plan, names);
+        }
+        Index(input, _)
+        | Unary(_, input)
+        | Flatten(input)
+        | Length(input)
+        | Year(input)
+        | Convert(input) => add_expr(input, names),
+        Binary(_, left, right) => {
+            add_expr(left, names);
+            add_expr(right, names);
+        }
+        Object(fields) => fields.iter().for_each(|field| add_expr(&field.expr, names)),
+        List(items) => items.iter().for_each(|item| add_expr(item, names)),
+        Map { input, body, .. } | Construct { input, body, .. } => {
+            add_expr(input, names);
+            add_expr(body, names);
+        }
+    }
 }
 
 /// Accept a field of a local row, or a field reached through its Objects.

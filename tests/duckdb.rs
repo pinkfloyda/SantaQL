@@ -3192,7 +3192,7 @@ fn parquet_decimal_scan_checks_only_narrowing_fields_and_rechecks_replaced_sourc
     );
     fs::rename(update, &path).unwrap();
 
-    let query = "Prices | filter id == 0 { id }";
+    let query = "Prices | filter id == 0 { id, items }";
     let error = original.run(query).unwrap_err();
     assert!(
         error
@@ -3228,7 +3228,7 @@ fn parquet_decimal_checks_the_whole_digit_budget_before_filtering() {
     ))
     .unwrap();
     let db = Database::open_folder(&temp.0).unwrap();
-    let error = db.run("Wide | filter id == 0 { id }").unwrap_err();
+    let error = db.run("Wide | filter id == 0 { id, price }").unwrap_err();
     assert!(
         error
             .to_string()
@@ -3634,6 +3634,56 @@ fn tsv_files_split_only_on_tabs() {
         fs::write(temp.0.join("T.tsv"), body).unwrap();
         let error = Database::open_folder(&temp.0).err().unwrap().to_string();
         assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn unused_parquet_columns_cannot_fail_a_query() {
+    let temp = TempDir::new();
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(&format!(
+            "COPY (SELECT * FROM (VALUES
+                (1, 18446744073709551615::UBIGINT, 0.123456789012345678::DECIMAL(38,18), {{'u': 18446744073709551615::UBIGINT, 'n': 7}}),
+                (1, 5::UBIGINT, 0.5::DECIMAL(38,18), {{'u': 5::UBIGINT, 'n': 8}})) AS t(id, hash, dec, o))
+             TO {} (FORMAT PARQUET)",
+            quote(&temp.0.join("U.parquet"))
+        ))
+        .unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (query, expected) in [
+        ("U { id }", r#"[{"id":1},{"id":1}]"#),
+        ("U | filter id == 1 | stats { n: count() }", r#"[{"n":2}]"#),
+        ("U { id } | distinct", r#"[{"id":1}]"#),
+        ("U | order by id { id }", r#"[{"id":1},{"id":1}]"#),
+        (
+            "U | join U [b] on b.id == id | stats { n: count() }",
+            r#"[{"n":4}]"#,
+        ),
+    ] {
+        assert_exact_rows(&db, query, expected);
+    }
+    // Anything that depends on the column still reports it, even when the
+    // final output drops the column.
+    for query in [
+        "U",
+        "U { hash }",
+        "U { dec }",
+        "U { x: o.u }",
+        "U | filter hash == 5 { id }",
+        "U | distinct { id }",
+        "U | order by id | limit 1 { id }",
+        "U | stats { n: count(hash) }",
+        "U | join U [b] on b.id == id { b }",
+        "U { all: collect(U) }",
+        "U | expand [hash] as h { id }",
+    ] {
+        let plan = db.plan(query);
+        if let Ok(plan) = plan {
+            assert!(db.execute(&plan).is_err(), "{query}");
+        } else {
+            assert!(query.contains("expand"), "{query}: {plan:?}");
+        }
     }
 }
 

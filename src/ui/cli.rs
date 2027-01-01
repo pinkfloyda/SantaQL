@@ -54,7 +54,7 @@ pub(super) fn run() -> Result<()> {
             "--help" | "-h" => {
                 #[cfg(feature = "tui")]
                 println!(
-                    "Open the workspace in a terminal with santaql or santaql DATA_PATH.\n+                     A data file or directory is loaded at startup.\n"
+                    "Open the workspace in a terminal with santaql or santaql DATA_PATH.\nA data file or directory is loaded at startup.\n"
                 );
                 print!("{USAGE}");
                 return Ok(());

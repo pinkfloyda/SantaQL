@@ -3286,6 +3286,89 @@ fn csv_validation_preserves_quoted_records_alternate_delimiters_and_single_field
 }
 
 #[test]
+fn csv_decimal_fast_path_matches_an_exact_oracle() {
+    use std::fmt::Write;
+
+    let temp = TempDir::new();
+    let path = temp.0.join("T.csv");
+    // Accepted spellings and their value in billionths, with each boundary of
+    // the 18-digit fast path and of Decimal(38,9).
+    let billion = 1_000_000_000_i128;
+    let mut cases: Vec<(String, i128)> = [
+        ("0.5", billion / 2),
+        ("-0", 0),
+        ("+7.25", 7_250_000_000),
+        (".000000001", 1),
+        ("-.5", -billion / 2),
+        ("3.", 3 * billion),
+        ("999999999.999999999", 10_i128.pow(18) - 1),
+        ("-999999999.999999999", 1 - 10_i128.pow(18)),
+        ("1000000000", 10_i128.pow(18)),
+        ("-1000000000.000000001", -10_i128.pow(18) - 1),
+        ("1.2500000000000", 1_250_000_000),
+        ("1.5e2", 150 * billion),
+        ("1e-9", 1),
+        ("2500E-3", 2_500_000_000),
+        ("  8.5  ", 8_500_000_000),
+        (
+            "99999999999999999999999999999.999999999",
+            10_i128.pow(38) - 1,
+        ),
+    ]
+    .map(|(text, units)| (text.into(), units))
+    .into();
+    let mut seed = 7_u64;
+    for _ in 0..5000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let units = i128::from(seed as i64 >> (seed >> 58));
+        let sign = if units < 0 { "-" } else { "" };
+        let size = units.unsigned_abs();
+        cases.push((
+            format!("{sign}{}.{:09}", size / 1_000_000_000, size % 1_000_000_000),
+            units,
+        ));
+    }
+    let mut body = String::from("id,price\n");
+    for (id, (text, _)) in cases.iter().enumerate() {
+        writeln!(body, "{id},{text}").unwrap();
+    }
+    writeln!(body, "{},", cases.len()).unwrap();
+    fs::write(&path, body).unwrap();
+    fs::write(temp.0.join("T.schema.json"), r#"{"price":"Decimal"}"#).unwrap();
+    for sample in [None, Some(1)] {
+        let db = Database::open_folder_with_sample(&temp.0, sample).unwrap();
+        let rows = db.run("T | order by id").unwrap();
+        assert_eq!(rows.len(), cases.len() + 1);
+        for (row, (text, units)) in rows.iter().zip(&cases) {
+            let size = units.unsigned_abs();
+            let sign = if *units < 0 { "-" } else { "" };
+            let exact = format!("{sign}{}.{:09}", size / 1_000_000_000, size % 1_000_000_000);
+            assert_eq!(row["price"].to_string(), exact, "{text}");
+        }
+        assert!(rows[cases.len()]["price"].is_null());
+    }
+    // A bad value on a row that the filter drops must still be reported.
+    for bad in [
+        "0.0000000001",
+        "15e-10",
+        "1_000",
+        "abc",
+        "1.2.3",
+        "-",
+        ".",
+        "0x10",
+        "NaN",
+        "\t5",
+        "100000000000000000000000000000",
+    ] {
+        fs::write(&path, format!("id,price\n1,2.5\n2,{bad}\n")).unwrap();
+        let db = Database::open_folder(&temp.0).unwrap();
+        let error = db.run("T | filter id == 1").unwrap_err().to_string();
+        assert!(error.contains("without loss"), "{bad}: {error}");
+    }
+}
+
+#[test]
 fn csv_rejects_title_lines_above_a_delimited_header() {
     let temp = TempDir::new();
     let path = temp.0.join("T.csv");

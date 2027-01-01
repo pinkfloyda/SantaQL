@@ -1495,14 +1495,7 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     let text = format!("trim(CAST({value} AS VARCHAR))");
     let decimal = format!("TRY_CAST({text} AS DECIMAL(38,9))");
     let exact = match input {
-        DecimalInput::Csv => {
-            // An ordinary fixed-point token with at most nine fractional
-            // digits needs only the range check from the cast.
-            let ordinary = string(r"^[+-]?(?:[0-9]+(?:\.[0-9]{0,9})?|\.[0-9]{1,9})$");
-            let check = text_fits_scale(&text, 9);
-            format!("CASE WHEN regexp_full_match({text}, {ordinary}) THEN true ELSE {check} END")
-        }
-        DecimalInput::Text => text_fits_scale(&text, 9),
+        DecimalInput::Csv | DecimalInput::Text => text_fits_scale(&text, 9),
         _ => format!("TRY(cast_to_type({decimal}, {value})) = {value}"),
     };
     let hint = if input == DecimalInput::Csv {
@@ -1513,8 +1506,20 @@ fn checked_decimal(value: &str, input: DecimalInput, path: &str) -> String {
     let message = string(&format!(
         "{path}: value cannot be represented without loss as Decimal(38,9){hint}"
     ));
+    let ordinary = if input == DecimalInput::Csv {
+        // An ordinary fixed-point token with at most nine fractional digits
+        // needs only the range check from the cast. DuckDB parses 18 digits
+        // in 64-bit arithmetic, several times faster than 38, so use the wide
+        // cast only for values outside that range.
+        let pattern = string(r"^[+-]?(?:[0-9]+(?:\.[0-9]{0,9})?|\.[0-9]{1,9})$");
+        format!(
+            "WHEN regexp_full_match({text}, {pattern}) THEN coalesce(CAST(TRY_CAST({text} AS DECIMAL(18,9)) AS DECIMAL(38,9)), {decimal}, error({message})) "
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "CASE WHEN {value} IS NULL THEN NULL WHEN {decimal} IS NOT NULL AND {exact} THEN {decimal} ELSE error({message}) END"
+        "CASE WHEN {value} IS NULL THEN NULL {ordinary}WHEN {decimal} IS NOT NULL AND {exact} THEN {decimal} ELSE error({message}) END"
     )
 }
 

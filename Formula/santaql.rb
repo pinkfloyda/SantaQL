@@ -1,10 +1,10 @@
 class Santaql < Formula
   desc "Read-only query language for tables and nested data"
   homepage "https://github.com/pinkfloyda/SantaQL"
-  url "https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.13/santaql-0.0.13-macos-arm64.tar.gz"
-  version "0.0.13"
+  url "https://github.com/pinkfloyda/SantaQL/releases/download/v0.0.14/santaql-0.0.14-macos-arm64.tar.gz"
+  version "0.0.14"
   version_scheme 1
-  sha256 "c7aee41fc130bd4802d2f026625821fc097d48fb232e30a7b3640cf30c84c781"
+  sha256 "deb7380d5a881264d1b95267c082f5a2e96375ccaa273263931d4e785789a98f"
   license "MIT"
 
   depends_on arch: :arm64

@@ -5003,9 +5003,10 @@ fn computed_conditions_hash_keys_in_nested_lists_and_joins() {
 fn held_conditions_raise_only_when_the_original_order_reaches_them() {
     let temp = TempDir::new();
     let integers = r#"{"id":"Integer","k":"Integer","v":"Integer"}"#;
-    for name in ["L", "R"] {
+    for name in ["L", "R", "None"] {
         fs::write(temp.0.join(format!("{name}.schema.json")), integers).unwrap();
     }
+    fs::write(temp.0.join("None.csv"), "id,k,v\n").unwrap();
     let run = |left: &str, right: &str| {
         fs::write(temp.0.join("L.csv"), format!("id,k,v\n{left}")).unwrap();
         fs::write(temp.0.join("R.csv"), format!("id,k,v\n{right}")).unwrap();
@@ -5015,6 +5016,7 @@ fn held_conditions_raise_only_when_the_original_order_reaches_them() {
             "L [l] { x: [l.k] [i] { c: collect(R | filter k == i and 1 // v == 1) } }",
             "L [l] | filter length(collect(R | filter k == l.k and 1 // v == 1)) > 0",
             "L | join R [r] on k == 1 // r.v and r.id > 0 and v + r.v > 0",
+            "None | join R [r] on 1 // r.v == 1",
         ]
         .map(|query| match db.run(query) {
             Ok(_) => false,
@@ -5025,20 +5027,30 @@ fn held_conditions_raise_only_when_the_original_order_reaches_them() {
         })
     };
     // The false key skips the division. A failing join key is always reached.
-    assert_eq!(run("1,1,1\n", "1,2,0\n"), [false, false, false, true]);
-    assert_eq!(run("1,1,1\n", "1,1,0\n"), [true, true, true, true]);
+    assert_eq!(
+        run("1,1,1\n", "1,2,0\n"),
+        [false, false, false, true, false]
+    );
+    assert_eq!(run("1,1,1\n", "1,1,0\n"), [true, true, true, true, false]);
     // A null key does not skip it, but a null list item has no projection.
-    assert_eq!(run("1,,1\n", "1,2,0\n"), [true, false, true, true]);
-    assert_eq!(run("", "1,1,0\n"), [false; 4]);
+    assert_eq!(run("1,,1\n", "1,2,0\n"), [true, false, true, true, false]);
+    assert_eq!(run("", "1,1,0\n"), [false; 5]);
 
     // A row whose computed value failed is returned once, by one branch.
     fs::write(temp.0.join("L.csv"), "id,k,v\n1,1,5\n").unwrap();
     fs::write(temp.0.join("R.csv"), "id,k,v\n1,1,0\n").unwrap();
     let db = Database::open_folder(&temp.0).unwrap();
-    for (query, expected) in [(
-        "L [l] { n: length(collect(R | filter not (id == 2 and (l.v < 1 or 1 // v == 1)))) }",
-        r#"[{"n":1}]"#,
-    )] {
+    for (query, expected) in [
+        (
+            "L [l] { n: length(collect(R | filter not (id == 2 and (l.v < 1 or 1 // v == 1)))) }",
+            r#"[{"n":1}]"#,
+        ),
+        // Nothing pairs with the parent, so its condition is never reached.
+        (
+            "L [l] { n: length(collect(None | filter 1 // (l.v - 5) == 1 and l.id > 0)) }",
+            r#"[{"n":0}]"#,
+        ),
+    ] {
         assert_exact_rows(&db, query, expected);
     }
 }

@@ -466,6 +466,22 @@ impl Translator<'_> {
                 {
                     return Ok(format!("({select})"));
                 }
+                let apart = !inline
+                    && !outer.refs.is_empty()
+                    && matches!(input.node, Relation::Scan(_) | Relation::Named { .. })
+                    && !refers_to(predicate, *row);
+                if apart {
+                    // DuckDB would test the enclosing row even if the child
+                    // relation has no row to pair it with.
+                    let stage = self.relation(input, &Scope::default())?;
+                    let (q, scope) = row_scope(outer, *row, &input.schema);
+                    let condition = self.condition(predicate, &scope, false)?;
+                    let source = outer.guarded_source(stage.clone());
+                    return Ok(format!(
+                        "(SELECT {q}.* FROM {source} AS {q} \
+                         WHERE CASE WHEN (SELECT count(*) FROM {stage}) > 0 THEN {condition} ELSE false END)"
+                    ));
+                }
                 let mut relation = self.relation(input, outer)?;
                 let correlated_key = !outer.refs.is_empty() && lone_equality(predicate, outer);
                 if !inline && correlated_key && self.inline_scan(input) {
@@ -670,6 +686,30 @@ impl Translator<'_> {
                         matches
                     };
                     return Ok(self.materialize(select));
+                }
+                if top && !total {
+                    // DuckDB tests a condition on one relation before the join.
+                    // Without rows on the other side there is no pair to test.
+                    let uses = [refers_to(on, *left_row), refers_to(on, *right_row)];
+                    if uses == [false, true] {
+                        if !self.repeatable(left, outer) {
+                            left_relation = self.materialize(format!(
+                                "SELECT * FROM {left_relation} AS source_row"
+                            ));
+                        }
+                        right_relation = self.materialize(format!(
+                            "SELECT * FROM {right_relation} AS source_row WHERE (SELECT count(*) FROM {left_relation}) > 0"
+                        ));
+                    } else if uses == [true, false] && *kind == JoinKind::Inner {
+                        if !self.repeatable(right, outer) {
+                            right_relation = self.materialize(format!(
+                                "SELECT * FROM {right_relation} AS source_row"
+                            ));
+                        }
+                        left_relation = self.materialize(format!(
+                            "SELECT * FROM {left_relation} AS source_row WHERE (SELECT count(*) FROM {right_relation}) > 0"
+                        ));
+                    }
                 }
                 let on = self.condition(on, &scope, direct)?;
                 let join = if *kind == JoinKind::Left {

@@ -4936,3 +4936,109 @@ fn csv_words_stay_text_until_boolean_converts_them() {
     let error = db.plan("T { b: boolean(id) }").unwrap_err().to_string();
     assert!(error.contains("boolean does not accept Integer"), "{error}");
 }
+
+#[test]
+fn computed_conditions_hash_keys_in_nested_lists_and_joins() {
+    let temp = TempDir::new();
+    let mut children = String::from("id,hid,amt,ok\n");
+    for id in 0..40_000 {
+        let hid = if id % 10 == 0 {
+            String::new()
+        } else {
+            (id % 10_007).to_string()
+        };
+        children.push_str(&format!("{id},{hid},{},{}\n", id % 9, id % 2 == 0));
+    }
+    let parents: String = (0..10_000).map(|id| format!("{id},{}\n", id % 5)).collect();
+    fs::write(temp.0.join("B.csv"), children).unwrap();
+    fs::write(temp.0.join("H.csv"), format!("id,w\n{parents}")).unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    let count = |keep: &dyn Fn(usize) -> bool| {
+        (0..40_000)
+            .filter(|id| id % 10 != 0 && id % 10_007 < 10_000 && keep(*id))
+            .count()
+    };
+    let confirmed = count(&|id| id % 2 == 0);
+    let large = count(&|id| id % 9 + 1 > 5);
+    for (query, expected) in [
+        (
+            "H [h] { r: [h.w] [x] { n: length(collect(B | filter hid == h.id and boolean(ok))) } }
+             | stats { n: sum(r[0].n) }",
+            confirmed,
+        ),
+        (
+            "H [h] | expand collect(B | filter hid == h.id and amt + 1 > 5) as q | stats { n: count() }",
+            large,
+        ),
+        (
+            "H [h] { id, n: length(collect(B | filter hid + 0 == h.id and amt + 1 > 5)) } | stats { n: sum(n) }",
+            large,
+        ),
+        (
+            "B | join H [h] on hid + 0 == h.id and amt + 1 > 5 | stats { n: count() }",
+            large,
+        ),
+        (
+            "B | left join H [h] on hid + 0 == h.id and amt + 1 > 5 | stats { n: count(h.id) }",
+            large,
+        ),
+    ] {
+        let plan = db.plan(query).unwrap();
+        assert_eq!(
+            json!(db.execute(&plan).unwrap()),
+            json!([{ "n": expected }]),
+            "{query}"
+        );
+        let physical: String = connection
+            .query_row(&format!("EXPLAIN {}", db.sql(&plan).unwrap()), [], |row| {
+                row.get(1)
+            })
+            .unwrap();
+        assert!(physical.contains("HASH_JOIN"), "{query}: {physical}");
+    }
+}
+
+#[test]
+fn held_conditions_raise_only_when_the_original_order_reaches_them() {
+    let temp = TempDir::new();
+    let integers = r#"{"id":"Integer","k":"Integer","v":"Integer"}"#;
+    for name in ["L", "R"] {
+        fs::write(temp.0.join(format!("{name}.schema.json")), integers).unwrap();
+    }
+    let run = |left: &str, right: &str| {
+        fs::write(temp.0.join("L.csv"), format!("id,k,v\n{left}")).unwrap();
+        fs::write(temp.0.join("R.csv"), format!("id,k,v\n{right}")).unwrap();
+        let db = Database::open_folder(&temp.0).unwrap();
+        [
+            "L [l] { x: [1] [i] { c: collect(R | filter k == l.k and 1 // v == 1) } }",
+            "L [l] { x: [l.k] [i] { c: collect(R | filter k == i and 1 // v == 1) } }",
+            "L [l] | filter length(collect(R | filter k == l.k and 1 // v == 1)) > 0",
+            "L | join R [r] on k == 1 // r.v and r.id > 0 and v + r.v > 0",
+        ]
+        .map(|query| match db.run(query) {
+            Ok(_) => false,
+            Err(error) => {
+                assert!(error.to_string().contains("division by zero"), "{error}");
+                true
+            }
+        })
+    };
+    // The false key skips the division. A failing join key is always reached.
+    assert_eq!(run("1,1,1\n", "1,2,0\n"), [false, false, false, true]);
+    assert_eq!(run("1,1,1\n", "1,1,0\n"), [true, true, true, true]);
+    // A null key does not skip it, but a null list item has no projection.
+    assert_eq!(run("1,,1\n", "1,2,0\n"), [true, false, true, true]);
+    assert_eq!(run("", "1,1,0\n"), [false; 4]);
+
+    // A row whose computed value failed is returned once, by one branch.
+    fs::write(temp.0.join("L.csv"), "id,k,v\n1,1,5\n").unwrap();
+    fs::write(temp.0.join("R.csv"), "id,k,v\n1,1,0\n").unwrap();
+    let db = Database::open_folder(&temp.0).unwrap();
+    for (query, expected) in [(
+        "L [l] { n: length(collect(R | filter not (id == 2 and (l.v < 1 or 1 // v == 1)))) }",
+        r#"[{"n":1}]"#,
+    )] {
+        assert_exact_rows(&db, query, expected);
+    }
+}

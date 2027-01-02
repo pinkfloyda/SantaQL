@@ -180,6 +180,8 @@ struct Scope<'a> {
     /// The row and relation of a top-level projection, whose every row is
     /// evaluated. The relation can be read again.
     parent: Option<(Binding, String)>,
+    /// SQL for expressions whose value a stage already holds, by node address.
+    computed: BTreeMap<*const Expr, String>,
 }
 
 impl Scope<'_> {
@@ -458,6 +460,12 @@ impl Translator<'_> {
                 row,
                 predicate,
             } => {
+                if !inline
+                    && outer.parent.is_none()
+                    && let Some(select) = self.split_filter(input, *row, predicate, outer)?
+                {
+                    return Ok(format!("({select})"));
+                }
                 let mut relation = self.relation(input, outer)?;
                 let correlated_key = !outer.refs.is_empty() && lone_equality(predicate, outer);
                 if !inline && correlated_key && self.inline_scan(input) {
@@ -471,6 +479,12 @@ impl Translator<'_> {
                     && !correlated_key
                     && let Some(select) =
                         self.keyed_filter(input, &relation, *row, predicate, outer, &scope)?
+                {
+                    return Ok(format!("({select})"));
+                }
+                if !inline
+                    && outer.parent.is_some()
+                    && let Some(select) = self.split_filter(input, *row, predicate, outer)?
                 {
                     return Ok(format!("({select})"));
                 }
@@ -529,16 +543,23 @@ impl Translator<'_> {
                     (*left_row, left.schema.as_slice()),
                     (*right_row, right.schema.as_slice()),
                 ];
-                let direct = inline
-                    || lone_equality(on, outer)
+                let total = inline
                     || total_condition(on, &|value| {
                         total_operand(value, &|path| local_path(path, &rows))
                     });
-                let keyed = (outer.refs.is_empty() && outer.guards.is_empty())
-                    .then(|| KeyedCondition::new(on, rows[0], rows[1]))
+                let direct = total || lone_equality(on, outer);
+                let top = outer.refs.is_empty() && outer.guards.is_empty();
+                // Keys such as id + 0 can fail, so compute them once per row.
+                let operands = if top && !total {
+                    computed_keys(on, &rows)
+                } else {
+                    Default::default()
+                };
+                let keyed = top
+                    .then(|| KeyedCondition::new(on, rows[0], rows[1], &operands))
                     .flatten()
                     .filter(|keyed| {
-                        !direct
+                        !total
                             || *kind == JoinKind::Left
                                 && keyed.splits_left_join(*left_row, *right_row)
                     });
@@ -558,13 +579,14 @@ impl Translator<'_> {
                         right_relation = self
                             .materialize(format!("SELECT * FROM {right_relation} AS source_row"));
                     }
-                    let number = unused_name(&left.schema);
+                    let number = unused_name("santa_number", &left.schema);
+                    let held = unused_name("santa_held", &left.schema);
                     if *kind == JoinKind::Left {
                         left_relation = self.materialize(format!(
                             "SELECT *, row_number() OVER () AS {number} FROM {left_relation} AS source_row"
                         ));
                     }
-                    let sides = [
+                    let mut sides = [
                         (left_relation.clone(), q.clone()),
                         (
                             format!(
@@ -573,10 +595,40 @@ impl Translator<'_> {
                             r.clone(),
                         ),
                     ];
+                    let ordered = scope.clone();
+                    let mut failed = Vec::new();
+                    for (side, operands) in operands.iter().enumerate() {
+                        if operands.is_empty() {
+                            continue;
+                        }
+                        let (relation, alias) = sides[side].clone();
+                        let mut values = Vec::new();
+                        for (number, operand) in operands.iter().enumerate() {
+                            values.push(format!("k{number} := {}", self.expr(operand, &ordered)?));
+                            scope.computed.insert(
+                                std::ptr::from_ref(*operand),
+                                format!("struct_extract({alias}.{held}, 'k{number}')"),
+                            );
+                        }
+                        let stage = self.materialize(format!(
+                            "SELECT {alias}.*, {} AS {held} FROM {relation} AS {alias}",
+                            attempt(&values)
+                        ));
+                        failed.push((
+                            side,
+                            self.materialize(format!("SELECT * FROM {stage} WHERE {held} IS NULL")),
+                        ));
+                        sides[side].0 = format!("(SELECT * FROM {stage} WHERE {held} IS NOT NULL)");
+                    }
                     let columns = if *kind == JoinKind::Left {
                         format!("{q}.{number}, {r}.santa_row")
-                    } else {
+                    } else if operands[0].is_empty() {
                         format!("{q}.*, {r}.santa_row AS {}", ident(right_name))
+                    } else {
+                        format!(
+                            "{q}.* EXCLUDE ({held}), {r}.santa_row AS {}",
+                            ident(right_name)
+                        )
                     };
                     let condition = match &keyed {
                         Some(keyed) => self.keyed_match(keyed, &scope)?,
@@ -588,6 +640,20 @@ impl Translator<'_> {
                     )];
                     if let Some(keyed) = &keyed {
                         matches.extend(self.keyed_checks(keyed, &sides, &columns, &scope)?);
+                        // Compare rows whose key failed in order. They add no
+                        // matches, but their error may have to appear.
+                        for (side, stage) in &failed {
+                            let other = &sides[1 - side];
+                            let all = self.chain(Binary::And, &keyed.parts, &ordered)?;
+                            let (left, right) = if *side == 0 {
+                                (stage, &other.0)
+                            } else {
+                                (&other.0, stage)
+                            };
+                            matches.push(format!(
+                                "SELECT {columns} FROM {left} AS {q} JOIN {right} AS {r} ON ({all}) IS TRUE"
+                            ));
+                        }
                     }
                     let matches = matches.join(" UNION ALL ");
                     let select = if *kind == JoinKind::Left {
@@ -843,8 +909,12 @@ impl Translator<'_> {
         {
             return Ok(None);
         }
-        let Some(keyed) = KeyedCondition::new(predicate, (row, &input.schema), (*parent, *schema))
-        else {
+        let Some(keyed) = KeyedCondition::new(
+            predicate,
+            (row, &input.schema),
+            (*parent, *schema),
+            &Default::default(),
+        ) else {
             return Ok(None);
         };
         let q = format!("santa_row_{}", row.0);
@@ -862,6 +932,98 @@ impl Translator<'_> {
             select.push_str(&format!(" UNION ALL SELECT * FROM {checks}"));
         }
         Ok(Some(select))
+    }
+
+    /// Filter a nested query whose conditions are computed, without comparing
+    /// every child with every enclosing row. A stage computes what depends on the
+    /// child alone. Rows where that fails are kept apart and compared in order,
+    /// so an error appears exactly when the original condition reaches it.
+    fn split_filter(
+        &mut self,
+        input: &Plan,
+        row: Binding,
+        predicate: &Expr,
+        outer: &Scope<'_>,
+    ) -> Result<Option<String>> {
+        if outer.refs.is_empty()
+            || outer.collect_filter.is_some()
+            || contains_collect(predicate)
+            || !matches!(input.node, Relation::Scan(_) | Relation::Named { .. })
+        {
+            return Ok(None);
+        }
+        let (q, scope) = row_scope(outer, row, &input.schema);
+        let rows = [(row, input.schema.as_slice())];
+        let mut parts = Vec::new();
+        add_operands(Binary::And, predicate, &mut parts);
+        let plain = |part: &Expr| simple_filter(part, &rows, outer);
+        let (own, others): (Vec<&Expr>, Vec<&Expr>) =
+            parts.iter().partition(|part| refers_only_to(part, row));
+        let own_fails = !own.iter().all(|part| plain(part));
+        let mut operands = Vec::new();
+        for part in others.iter().filter(|part| !plain(part)) {
+            add_own_operands(
+                part,
+                row,
+                &|value| total_operand(value, &|field| direct_field(field, &rows, outer)),
+                &mut operands,
+            );
+        }
+        if others.is_empty() || !own_fails && operands.is_empty() {
+            return Ok(None);
+        }
+        let held = unused_name("santa_held", &input.schema);
+        let mut ready = scope.clone();
+        for (number, operand) in operands.iter().enumerate() {
+            ready.computed.insert(
+                std::ptr::from_ref(*operand),
+                format!("struct_extract({q}.{held}, 'k{number}')"),
+            );
+        }
+        let total = |part: &Expr| {
+            total_condition(part, &|value| {
+                operands.iter().any(|operand| std::ptr::eq(*operand, value))
+                    || total_operand(value, &|field| direct_field(field, &rows, outer))
+            })
+        };
+        if !others.iter().all(|part| total(part)) {
+            return Ok(None);
+        }
+
+        // Only the child is in scope here, so lambdas may capture its columns.
+        let (_, alone) = row_scope(&Scope::default(), row, &input.schema);
+        let mut values = Vec::new();
+        if !own.is_empty() {
+            let own = self.chain(Binary::And, &own, &alone)?;
+            values.push(format!("v := {own}"));
+        }
+        for (number, operand) in operands.iter().enumerate() {
+            values.push(format!("k{number} := {}", self.expr(operand, &alone)?));
+        }
+        let source = self.relation(input, &Scope::default())?;
+        let stage = self.materialize(format!(
+            "SELECT {q}.*, {} AS {held} FROM {source} AS {q}",
+            attempt(&values)
+        ));
+
+        // Rows that failed belong to the second branch alone.
+        let mut conditions = vec![format!("{q}.{held} IS NOT NULL")];
+        if !own.is_empty() {
+            conditions.push(format!("struct_extract({q}.{held}, 'v')"));
+        }
+        for part in &others {
+            conditions.push(self.scan_condition(part, &ready)?);
+        }
+        let columns = format!("{q}.* EXCLUDE ({held})");
+        let source = outer.guarded_source(stage.clone());
+        let failed = self.materialize(format!("SELECT * FROM {stage} WHERE {held} IS NULL"));
+        let failed = outer.guarded_source(failed);
+        let ordered = self.chain(Binary::And, &parts, &scope)?;
+        Ok(Some(format!(
+            "SELECT {columns} FROM {source} AS {q} WHERE {} \
+             UNION ALL SELECT {columns} FROM {failed} AS {q} WHERE {ordered} IS TRUE",
+            conditions.join(" AND ")
+        )))
     }
 
     fn keyed_match(&mut self, keyed: &KeyedCondition<'_>, scope: &Scope<'_>) -> Result<String> {
@@ -1248,6 +1410,9 @@ impl Translator<'_> {
     }
 
     fn expr(&mut self, expr: &Expr, scope: &Scope<'_>) -> Result<String> {
+        if let Some(value) = scope.computed.get(&std::ptr::from_ref(expr)) {
+            return Ok(value.clone());
+        }
         Ok(match &expr.node {
             Expression::Literal(literal) => match literal {
                 Literal::Null => "NULL".into(),
@@ -1905,14 +2070,21 @@ struct Key<'a> {
 }
 
 impl<'a> KeyedCondition<'a> {
-    fn new(on: &'a Expr, left: (Binding, &[Field]), right: (Binding, &[Field])) -> Option<Self> {
+    /// Treat the `held` operands of each side as values that cannot fail.
+    fn new(
+        on: &'a Expr,
+        left: (Binding, &[Field]),
+        right: (Binding, &[Field]),
+        held: &[Vec<&Expr>; 2],
+    ) -> Option<Self> {
         if contains_collect(on) {
             return None;
         }
         let rows = [left, right];
         let total = |expr: &Expr| {
             total_condition(expr, &|value| {
-                total_operand(value, &|path| local_path(path, &rows))
+                held.iter().flatten().any(|held| std::ptr::eq(*held, value))
+                    || total_operand(value, &|path| local_path(path, &rows))
             })
         };
         let bindings = [left.0, right.0];
@@ -2027,8 +2199,100 @@ fn refers_to(expr: &Expr, row: Binding) -> bool {
     }
 }
 
-fn unused_name(fields: &[Field]) -> String {
-    let mut name = String::from("santa_number");
+/// Whether an expression uses no row other than this one.
+fn refers_only_to(expr: &Expr, row: Binding) -> bool {
+    fn check(expr: &Expr, allowed: &mut Vec<Binding>) -> bool {
+        use Expression::*;
+        match &expr.node {
+            Ref(binding) => allowed.contains(binding),
+            Literal(_) => true,
+            Collect(_) => false,
+            Field(e, _)
+            | Index(e, _)
+            | Unary(_, e)
+            | Flatten(e)
+            | Length(e)
+            | Year(e)
+            | Convert(e) => check(e, allowed),
+            Binary(_, l, r) => check(l, allowed) && check(r, allowed),
+            Object(fields) => fields.iter().all(|field| check(&field.expr, allowed)),
+            List(items) => items.iter().all(|item| check(item, allowed)),
+            Map { input, item, body } | Construct { input, item, body } => {
+                let input = check(input, allowed);
+                allowed.push(*item);
+                let body = check(body, allowed);
+                allowed.pop();
+                input && body
+            }
+        }
+    }
+    check(expr, &mut vec![row])
+}
+
+/// Operands that can fail in equalities between the two rows of a join, by side.
+fn computed_keys<'a>(on: &'a Expr, rows: &[(Binding, &[Field]); 2]) -> [Vec<&'a Expr>; 2] {
+    let mut operands: [Vec<&Expr>; 2] = Default::default();
+    let mut parts = Vec::new();
+    add_operands(Binary::And, on, &mut parts);
+    for part in parts {
+        let Expression::Binary(Binary::Eq, left, right) = &part.node else {
+            continue;
+        };
+        let side = |expr: &Expr| {
+            (0..2).find(|side| {
+                let row = rows[*side].0;
+                refers_to(expr, row) && refers_only_to(expr, row)
+            })
+        };
+        if let (Some(l), Some(r)) = (side(left), side(right))
+            && l != r
+        {
+            for (side, operand) in [(l, left), (r, right)] {
+                if !total_operand(operand, &|path| local_path(path, rows)) {
+                    operands[side].push(operand);
+                }
+            }
+        }
+    }
+    operands
+}
+
+/// Find the operands of comparisons that use only this row and can fail.
+fn add_own_operands<'a>(
+    expr: &'a Expr,
+    row: Binding,
+    total: &dyn Fn(&Expr) -> bool,
+    operands: &mut Vec<&'a Expr>,
+) {
+    match &expr.node {
+        Expression::Binary(operator, left, right) => {
+            for side in [left, right] {
+                if matches!(operator, Binary::And | Binary::Or) {
+                    add_own_operands(side, row, total, operands);
+                } else if refers_to(side, row) && refers_only_to(side, row) && !total(side) {
+                    operands.push(side);
+                }
+            }
+        }
+        Expression::Unary(Unary::Not, value) => add_own_operands(value, row, total, operands),
+        _ if refers_to(expr, row) && refers_only_to(expr, row) && !total(expr) => {
+            operands.push(expr);
+        }
+        _ => {}
+    }
+}
+
+/// A struct of these values, or null if computing any of them fails. DuckDB
+/// rejects error() directly inside TRY but accepts it inside a lambda.
+fn attempt(values: &[String]) -> String {
+    format!(
+        "list_extract(TRY(list_transform([true], lambda santa_try: struct_pack({}))), 1)",
+        values.join(", ")
+    )
+}
+
+fn unused_name(base: &str, fields: &[Field]) -> String {
+    let mut name = String::from(base);
     while fields
         .iter()
         .any(|field| field.name.eq_ignore_ascii_case(&name))
@@ -2190,6 +2454,7 @@ fn total_value(value: &Expr, field: &dyn Fn(&Expr) -> bool) -> bool {
         Expression::Length(input) | Expression::Year(input) | Expression::Index(input, _) => {
             total_value(input, field)
         }
+        Expression::Convert(input) if input.ty.kind == value.ty.kind => total_value(input, field),
         Expression::Binary(Binary::Add, left, right) => [left, right]
             .iter()
             .all(|operand| operand.ty.kind == Kind::String && total_value(operand, field)),

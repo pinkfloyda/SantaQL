@@ -4669,6 +4669,23 @@ fn csv_comment_characters_below_the_header_are_data() {
             "# made by x\r\nid,amount\r\n1,5\r\n#2,6\r\n",
             r##"[{"id":"#2","amount":6},{"id":"1","amount":5}]"##,
         ),
+        // A note can have as many commas as the header.
+        (
+            "# Exported Jan 1, by Jon\nid,name\n1,a\n",
+            r##"[{"id":1,"name":"a"}]"##,
+        ),
+        (
+            "# Exported Jan 1, by Jon\n\"id\",\"name\"\n\"1\",\"a\"\n",
+            r##"[{"id":1,"name":"a"}]"##,
+        ),
+        (
+            "# a, b\n# c, d\nid,name\n1,a\n",
+            r##"[{"id":1,"name":"a"}]"##,
+        ),
+        (
+            "# id,amount\n1,5\n2,6\n",
+            r##"[{"# id":1,"amount":5},{"# id":2,"amount":6}]"##,
+        ),
         // A name can start with the character.
         (
             "#id,amount\n1,5\n#2,6\n3,1\n",
@@ -4694,6 +4711,14 @@ fn csv_comment_characters_below_the_header_are_data() {
                 );
             }
         }
+    }
+    for unclear in [
+        "# name,lang\nAnn,Go\nBob,C\n",
+        "# Rows, total\nid,2024\n1,5\n",
+    ] {
+        fs::write(&path, unclear).unwrap();
+        let error = Database::open_folder(&temp.0).err().unwrap().to_string();
+        assert!(error.contains("could be a comment"), "{error}");
     }
     // A note below the data is an error rather than a lost line.
     fs::write(&path, "id,amount\n1,5\n2,6\n# total 11\n").unwrap();

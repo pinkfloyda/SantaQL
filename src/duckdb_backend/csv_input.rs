@@ -35,6 +35,8 @@ pub(super) struct Preamble {
 impl Preamble {
     /// The table starts at the first two neighboring lines with the same number
     /// of fields, so a header such as #id,amount is never taken for a comment.
+    /// A line such as "# Exported Jan 1, by Jon" can have that number by chance.
+    /// Numbers below names then show which line is the header.
     pub(super) fn find(path: &Path, tabs: bool, delimiter: Option<u8>) -> Result<Self> {
         Self::search(path, tabs, delimiter).map_err(super::io_error(path))
     }
@@ -54,7 +56,11 @@ impl Preamble {
         let mut previous: Option<(Vec<u8>, Self)> = None;
         // Comments can share their punctuation. Two of them start the table
         // only if the first line after the comments has the same width.
-        let mut comments: Option<(u8, usize, Self)> = None;
+        // If the first is a note, it also needs numbers below its names.
+        let mut comments: Option<(u8, usize, Self, Option<Vec<u8>>)> = None;
+        // Where the table starts if a note is the header, and if the line below
+        // it is. Keep that line, its delimiter, and whether it has the numbers.
+        let mut unclear: Option<(Self, Self, Vec<u8>, u8, bool)> = None;
         let mut position = none;
         for lines in 1.. {
             let (line, length) = read_line(&mut reader)?;
@@ -62,14 +68,30 @@ impl Preamble {
             if line.is_empty() && length > 0 {
                 continue;
             }
+            if let Some((note, below, names, delimiter, numbers)) = unclear {
+                // Numbers below the note make it the header. Numbers below the
+                // next line make that one the header.
+                if numbers_below(&names, &line, delimiter) != numbers {
+                    return Ok(if numbers { note } else { below });
+                }
+                return Err(std::io::Error::other(
+                    "the line that starts with \"# \" could be a comment or the CSV header; \
+                     remove the line if it is a comment, or remove \"# \" if it is the header",
+                ));
+            }
             let comment = line.starts_with(b"#");
-            comments = comments.filter(|(delimiter, width, _)| {
-                length == 0 || fields(&line, *delimiter).0.len() == *width
+            comments = comments.filter(|(delimiter, width, _, note)| {
+                length == 0
+                    || fields(&line, *delimiter).0.len() == *width
+                        && (comment
+                            || note
+                                .as_ref()
+                                .is_none_or(|names| numbers_below(names, &line, *delimiter)))
             });
-            if let Some((_, _, start)) = comments
+            if let Some((_, _, start, _)) = &comments
                 && !comment
             {
-                return Ok(start);
+                return Ok(*start);
             }
             if let Some((names, start)) = &previous {
                 let table = Dialect::candidates(tabs).iter().find(|&&delimiter| {
@@ -85,10 +107,22 @@ impl Preamble {
                             || detected == Some(delimiter)
                             || numbers_below_names(names.into_iter().zip(values)))
                 });
+                let note = names.starts_with(b"# ") || names.starts_with(b"#\t");
                 match table {
                     Some(&delimiter) if comment => {
-                        let width = fields(&line, delimiter).0.len();
-                        comments = comments.or(Some((delimiter, width, *start)));
+                        let names = note.then(|| names.clone());
+                        if names
+                            .as_ref()
+                            .is_none_or(|names| numbers_below(names, &line, delimiter))
+                        {
+                            let width = fields(&line, delimiter).0.len();
+                            comments = comments.or(Some((delimiter, width, *start, names)));
+                        }
+                    }
+                    Some(&delimiter) if note && length > 0 => {
+                        let numbers = numbers_below(names, &line, delimiter);
+                        unclear = Some((*start, position, line, delimiter, numbers));
+                        continue;
                     }
                     Some(_) => return Ok(*start),
                     None if !names.starts_with(b"#") => return Ok(none),
@@ -128,9 +162,21 @@ fn splits_text(delimiter: u8) -> bool {
     matches!(delimiter, b';' | b'|')
 }
 
+fn numbers_below(names: &[u8], values: &[u8], delimiter: u8) -> bool {
+    let (names, _) = fields(names, delimiter);
+    numbers_below_names(names.into_iter().zip(fields(values, delimiter).0))
+}
+
 fn numbers_below_names<'a>(mut pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> bool {
+    // Inference reads quoted numbers as numbers too.
     let number = |text: &[u8]| {
-        std::str::from_utf8(text).is_ok_and(|text| text.trim().parse::<f64>().is_ok())
+        std::str::from_utf8(text).is_ok_and(|text| {
+            let text = text.trim();
+            let quoted = text
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'));
+            quoted.unwrap_or(text).trim().parse::<f64>().is_ok()
+        })
     };
     pairs.any(|(name, value)| !number(name) && number(value))
 }
